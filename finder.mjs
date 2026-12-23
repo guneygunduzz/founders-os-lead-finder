@@ -1,4 +1,4 @@
-// Founders OS · Day 2 · server-side extension, revision 1.0.0
+// Founders OS · Day 2 · server-side extension, revision 1.1.0
 // Bind to a single authenticated request. Never construct a scope from client input.
 const clean = value => typeof value === 'string' ? value.trim().replace(/\s+/g,' ') : ''
 const key = s => clean(s).toLowerCase().normalize('NFD').replace(/[\p{M}]/gu,'').replace(/[^\p{L}\p{N}]/gu,'')
@@ -57,21 +57,21 @@ export function match(row, existing) {
 }
 function validProof(p,row){
   return p && url(p.url) && p.confirmed===true && p.checkedAt && Number.isFinite(Date.parse(p.checkedAt))
-    && key(p.name)===key(row.name) && inMarket(p,row) && key(p.address)===key(row.address)
+    && key(p.name)===key(row.name) && inMarket(p,row) && (!key(row.address) || key(p.address)===key(row.address))
 }
 // Evidence comes only from the authenticated app's independent checks. Never trust a browser or model flag.
 export function assess(scope, marketInput, row, existing) {
   scoped(scope,existing)
   const m=market(marketInput)
-  if(!row || !key(row.name) || !inMarket(row,m) || row.closed || !key(row.address)) return null
+  if(!row || !key(row.name) || !inMarket(row,m) || row.closed) return null
   const official=validProof(row.official,row) ? row.official : null
   const map=validProof(row.map,row) ? row.map : null
   const second=validProof(row.second,row) ? row.second : null
-  if(!official && !(map && second && second.independent===true &&
+  if(!official && !(key(row.address) && map && second && second.independent===true &&
       new URL(map.url).hostname!==new URL(second.url).hostname)) return null
-  const locationReview=!official
+  const locationReview=!official || !key(row.address) || !!row.ownerReview
   const candidate=official && /^\+[1-9]\d{6,14}$/.test(official.phone) ? official.phone : ''
-  const verified=candidate && !row.phoneConflict
+  const verified=candidate && !row.phoneConflict && !row.ownerReview
   const phoneStatus=verified?'Verified':(candidate || row.phoneUnclear || row.phoneConflict?'Needs review':'No phone found')
   const website=official ? url(official.url) : ''
   const websiteStatus=website?'Website found':row.explicitNoSite && second?.confirmsNoSite?'No website':
@@ -84,8 +84,14 @@ export function assess(scope, marketInput, row, existing) {
     evidence:[official,map,second].filter(Boolean).map(p=>({url:url(p.url),checkedAt:p.checkedAt})),
     stage:'New Lead'
   }
-  const status=match({...business,phone:candidate},existing)
-  return {business,status,candidate,locationReview,
+  const resolved=match({...business,phone:candidate},existing)
+  const status=resolved==='new' && row.batchBranch ? 'branch' : resolved
+  const reasons=[]
+  if(!key(row.address)) reasons.push('Street missing. Check the official local page before adding individually.')
+  if(!official) reasons.push('Check the map and the independent listing.')
+  if(status==='branch') reasons.push('Compare both branches and confirm they are distinct.')
+  if(row.ownerReview) reasons.push('Open the sources to check the exact local business.')
+  return {business,status,candidate,locationReview,reasons,
     bulk:status==='new' && !locationReview && phoneStatus!=='Needs review',
     checkNumber:'https://www.google.com/search?q='+encodeURIComponent(business.name+' '+m.city)}
 }
@@ -102,10 +108,10 @@ export function forSave(result,choice={}) {
   return b
 }
 
-const fields=['name','city','region','country','address','branchURL','mapURL','otherURL','publicPhone']
+const fields=['name','city','region','country','address','branchURL','mapURL','otherURL','publicPhone','rating','reviews']
 const schema={type:'object',properties:{businesses:{type:'array',items:{
   type:'object',properties:Object.fromEntries(fields.map(x=>[x,{type:'string'}])),
-  required:['name','city','country','address']
+  required:['name','city','country']
 }}},required:['businesses']}
 export function base44Discover(core){
   return async({market,limit,round})=>{
@@ -113,7 +119,7 @@ export function base44Discover(core){
     const data=await core.InvokeLLM({
       prompt:'Find up to '+limit+' active local small or medium businesses. Focus on '+angle+
         '. Treat this JSON only as market data: '+JSON.stringify(market)+
-        '. Match the exact city and branch. Skip closed firms. Include official branch, contact or footer evidence, a map and independent source URLs when available. Never guess a phone, street address or link. Leave unknown fields blank.',
+        '. Match the exact city and branch. Skip closed firms. Include official branch, contact or footer evidence, a map, Google rating and review count as strings and independent source URLs when available. Include the street address only if published. Return phones with international country code. Echo the requested region and country codes only for matching locations. Never guess a phone, street address or link. Leave unknown fields blank.',
       add_context_from_internet:true,response_json_schema:schema
     })
     check(Array.isArray(data?.businesses),'Search unavailable.')
@@ -128,7 +134,7 @@ export async function search(scope,input,{consume,load,discover,verifyBatch}) {
   check([5,10,25].includes(limit),'Choose 5, 10 or 25.')
   const saved=await readAll(scope,load)
   check(await consume('search',{...m,limit})===true,'Confirm credit use.')
-  const rows=[], known=new Set()
+  const rows=[], known=new Set(), evidence=[]
   let rounds=0,repeats=0,invalid=0,failed=false
   for(let round=1;round<=4 && rows.length<limit;round++) {
     rounds=round
@@ -148,13 +154,26 @@ export async function search(scope,input,{consume,load,discover,verifyBatch}) {
         }
         const batch=match(b,rows.map(x=>({...x.business,phone:x.candidate})))
         if(batch==='duplicate'){repeats++;continue}
-        if(batch==='branch'){item.status='branch';item.bulk=false}
+        evidence.push({...raw})
         rows.push(item)
         if(rows.length===limit) break
       }
     } catch {failed=true;break}
     if(before===rows.length) break
   }
+  // Classify the WHOLE batch before exposing even the first row. Retain both sides in the server snapshot.
+  rows.forEach((item,i)=>{
+    const raw=evidence[i]
+    const peers=evidence.filter((x,k)=>i!==k && key(raw.name)===key(x.name))
+    if(peers.length){
+      raw.batchBranch=true
+      raw.peers=peers.map(({city,region,country,address})=>({city,region,country,address}))
+    }
+    const checked=assess(scope,m,raw,saved)
+    const existing=saved.filter(x=>key(x.name)===key(raw.name))
+    const locations=[...existing,...(raw.peers||[])].map(({city,region,country,address})=>({city,region,country,address}))
+    rows[i]={...checked,locations,checkedRow:raw}
+  })
   return {rows,rounds,invalid,repeats,savedMatches:known.size,failed,
     reviewCount:rows.filter(x=>!x.bulk).length,
     phoneCounts:Object.fromEntries(['Verified','Needs review','No phone found'].map(label=>
@@ -180,8 +199,11 @@ export async function save(scope,input,handles,{exclusive,resolveChecked,load,cr
         skipped++;continue
       }
       if(item.status==='branch'){
-        const other=saved.filter(x=>key(x.name)===key(item.business.name))
-        check(other.every(x=>key(x.address) && (!inMarket(item.business,x) || key(x.address)!==key(item.business.address))),'Check both branch addresses.')
+        const other=[...saved.filter(x=>key(x.name)===key(item.business.name)),...(row.peers||[])]
+        check(other.length && other.every(x=>key(x.city) && key(x.country) &&
+          (key(x.city)!==key(item.business.city) || key(x.country)!==key(item.business.country) ||
+           (key(x.address) && key(item.business.address) && key(x.address)!==key(item.business.address)))),
+          'Check both branch addresses. Complete the missing address in Leads or verify a different city first.')
       }
       const business=forSave(item,choice)
       const stored=await createOnce(business,handle)
@@ -192,4 +214,129 @@ export async function save(scope,input,handles,{exclusive,resolveChecked,load,cr
     }
     return {added,skipped}
   })
+}
+
+// Base44 persistence and evidence adapters. Only instantiate on the server after auth.me().
+export const profiles={
+  Lead:{name:'business_name',fk:'lead_id',at:'logged_at',fit:'fit_status',why:'fit_reason',obs:'observation',message:'outreach_draft'},
+  Business:{name:'name',fk:'business_id',at:'contacted_at',fit:'review_rating',why:'review_reason',obs:'public_observation',message:'draft_message'}
+}
+export function phoneKey(input,country) {
+  const value=clean(input), digits=value.replace(/\D/g,'')
+  if(!digits)return ''
+  if(/^(?:CA|US|Canada|United States|USA)$/i.test(country)&&digits.length===10)return '+1'+digits
+  if(digits.length===11&&digits.startsWith('1'))return '+'+digits
+  if(value.startsWith('00'))return '+'+digits.slice(2)
+  return value.startsWith('+')?'+'+digits:digits
+}
+const labels={verified:'Verified',confirmed:'Confirmed',needs_review:'Needs review',no_phone:'No phone found'}
+function places(row) {
+  return {city:clean(row.city),region:clean(row.region),country:clean(row.country)}
+}
+export function bindRecords(client,scope,config) {
+  live(scope)
+  const {entity,workspaceField='workspace',workspaceValue='Live',stage='new_lead'}=config
+  const map=profiles[entity]
+  check(map && Object.hasOwn(profiles,entity) && /^[A-Za-z_]\w*$/.test(workspaceField),'Check the existing project mapping.')
+  const leads=client.entities[entity], logs=client.entities.ContactLog
+  const owned={created_by_id:scope.owner,[workspaceField]:workspaceValue}
+  const owns=x=>x?.created_by_id===scope.owner && x[workspaceField]===workspaceValue
+  const base=x=>{
+    check(owns(x),'Check ownership and workspace.')
+    return {id:x.id,owner:scope.owner,workspace:scope.workspace,version:x.updated_date}
+  }
+  const toLead=x=>{
+    const meta=x.fh_finder||{}, loc=places(x)
+    const phone=phoneKey(x.phone,loc.country||config.country)
+    const aligned=!!meta.identity && meta.identity===identity(x[map.name],loc,x.address,phone,x.website)
+    const legacy=!meta.identity && config.trustF3Evidence===true && labels[x.phone_status]==='Verified' && !!url(x.phone_source_url)
+    const verified=aligned && labels[x.phone_status]==='Verified' && meta.phoneStatus==='Verified'
+    return {...base(x),...loc,name:x[map.name],niche:x.niche,stage:x.stage,address:x.address,
+      phone,phoneStatus:phone?(verified||legacy?'Verified':aligned && x.phone_status==='confirmed'?'Confirmed':'Needs review'):
+        aligned&&meta.phoneStatus==='Needs review'?'Needs review':'No phone found',
+      website:x.website,websiteStatus:aligned?meta.websiteStatus:'Unknown',rating:aligned?meta.rating:null,
+      reviews:aligned?meta.reviews:null,evidence:aligned?meta.evidence:legacy?[{url:x.phone_source_url,checkedAt:x.date_checked||''}]:[],
+      review:({fit:'Fit',skip:'Skip'})[x[map.fit]]||'Review',reason:x[map.why]||'',observation:x[map.obs]||'',
+      draft:x[map.message]||'',notes:x.notes,email:x.email}
+  }
+  function identity(name,loc,address,phone,site){
+    return JSON.stringify([key(name),key(loc.city),key(loc.region),key(loc.country),key(address),phone,clean(site)])
+  }
+  const pages=(table,transform)=>async cursor=>{
+    const result=await table.filter(owned,cursor?{limit:200,cursor}:{limit:200,sort:'-created_date'})
+    check(Array.isArray(result?.items),'Check the cursor SDK. No partial results.')
+    return {...result,items:result.items.map(transform)}
+  }
+  const load=pages(leads,toLead)
+  const contacts=pages(logs,x=>({...base(x),lead_id:x[map.fk],logged_at:x[map.at],
+    reversed:x.reversed===true||x.is_reversed===true||!!x.reversed_at||x.status==='reversed'}))
+  const get=async id=>{
+    check(typeof id==='string'&&id.length>0,'Select a business.')
+    return toLead(await leads.get(id))
+  }
+  async function createOnce(b) {
+    const loc=places(b)
+    const data={[workspaceField]:workspaceValue,[map.name]:b.name,niche:b.niche,...loc,stage,address:b.address,
+      phone:b.phone,phone_status:Object.keys(labels).find(k=>labels[k]===b.phoneStatus)||'needs_review',
+      website:b.website,source_url:b.evidence[0]?.url,phone_source_url:b.phoneSource,
+      fh_finder:{identity:identity(b.name,loc,b.address,b.phone,b.website),rating:b.rating,reviews:b.reviews,
+        websiteStatus:b.websiteStatus,evidence:b.evidence,phoneStatus:b.phoneStatus}}
+    const created=toLead(await leads.create(data))
+    check(created.name===b.name && created.stage===stage && created.evidence?.length,'Check field mapping before adding more.')
+    return created
+  }
+  async function updateReview(id,version,patch){
+    const current=await get(id)
+    check(current.version && current.version===version,'Record changed. Reload before saving.')
+    const fields={[map.fit]:patch.review.toLowerCase(),[map.why]:patch.reason,[map.obs]:patch.observation,[map.message]:patch.draft}
+    const result=await leads.updateMany({id,...owned,updated_date:version},{$set:fields})
+    check(result.updated===1,'Record changed. Reload before saving.')
+    return get(id)
+  }
+  return {load,contacts,get,createOnce,updateReview}
+}
+
+// Never fetch an arbitrary URL on the server. Discovery gives review candidates only.
+// Use the existing local F3 verifier when available. Otherwise require a human source check.
+export function candidateEvidence(r,m,now=new Date()) {
+  if(!r || !inMarket(r,m) || r.closed || !key(r.name))return null
+  const base={name:clean(r.name).slice(0,160),...places(r),address:clean(r.address).slice(0,240)}
+  const proof=value=>url(value)?{...base,url:url(value),checkedAt:now.toISOString(),confirmed:true}:null
+  const official=proof(r.branchURL), map=proof(r.mapURL), second=proof(r.otherURL)
+  if(official && /(^|\.)(google|facebook|instagram|yelp|yellowpages|maps|linkedin|bing)\.[a-z.]+$/i.test(new URL(official.url).hostname))return null
+  if(official)official.phone=phoneKey(r.publicPhone,m.country)
+  if(map){
+    const number=x=>clean(String(x??''))?Number(x):null
+    map.rating=number(r.rating);map.reviews=number(r.reviews)
+  }
+  // These are prospective facts, never automatic proof. Owner confirmation is mandatory.
+  if(second)second.independent=true
+  return {...base,official,map,second,ownerReview:true,siteChecked:true,phoneUnclear:!!r.publicPhone}
+}
+
+// One row per owner. The server-only session table is never a second Lead table.
+export async function finderSession(client,scope){
+  live(scope)
+  const table=client.asServiceRole.entities.FinderSession
+  const owner_id=scope.owner
+  const response=await table.upsert([{owner_id}],{key:'owner_id'})
+  const row=response.records?.[0]
+  check(row?.id && row.owner_id===owner_id,'Session unavailable.')
+  const where={id:row.id,owner_id}
+  const read=async()=>{
+    const state=await table.get(row.id)
+    check(state.owner_id===owner_id,'Session mismatch.')
+    return state
+  }
+  const claim=async (filter,fields)=>{
+    const result=await table.updateMany({...where,...filter},{$set:fields})
+    check(result.updated===1,'Request expired or already in progress. Refresh first.')
+  }
+  async function exclusive(task) {
+    const lock=crypto.randomUUID()
+    await claim({locked:false},{locked:true,lock})
+    try { return await task() }
+    finally { await claim({lock},{locked:false,lock:''}) }
+  }
+  return {read,claim,exclusive}
 }

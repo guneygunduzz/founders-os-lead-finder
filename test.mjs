@@ -105,3 +105,146 @@ test('CSV includes contact 205 and stops on a broken last page',async()=>{
   assert((await exportLeads(scope,x)).csv.trim().endsWith('"Yes","Yes"'))
   await assert.rejects(exportLeads(scope,{...x,logs:()=>({items:[],has_more:true})}))
 })
+
+import {day2} from './review.mjs'
+import {candidateEvidence,forSave,phoneKey} from './finder.mjs'
+test('01 · original four-sentence company abbreviation, initialism, fifth sentence and missing question',()=>{
+  assert(shortQuestion('Sample Co. has a new location. I saw it. Nice work. Can we talk?'))
+  assert(shortQuestion('Your U.S. team grew. Is this a good time?'))
+  assert(!shortQuestion('One. Two. Three. Four. Five?'))
+  assert(!shortQuestion('Would you be interested.'))
+})
+test('02 · free text cannot export the original private examples in either CSV scope',async()=>{
+  const unsafe=['Contact me at privacy-test@example.invalid','Visit 9 Example Road','Text +1 (416) 555-0100','Call email＠example.org',row.notes,'Project '+row.id+' at 22 Willow St.']
+  for(const text of unsafe)for(const pageNo of ['all',1]){
+    const r={...row,reason:text,observation:text,draft:text}
+    const {csv}=await exportLeads(scope,{leads:page([r]),logs:page([]),include:()=>true,page:pageNo,timeZone:'America/Toronto',includeText:true})
+    assert(!csv.includes(text))
+    assert(csv.trim().endsWith('"","","","No","No"'))
+  }
+  const args={leads:page([{...row,draft:'Safe text'}]),logs:page([]),include:()=>true,page:'all',timeZone:'UTC'}
+  assert(!(await exportLeads(scope,args)).csv.includes('Safe text'))
+  assert((await exportLeads(scope,{...args,includeText:true})).csv.includes('Safe text'))
+})
+test('03 · official page with no street stays visible, requires a local check, never bulk',()=>{
+  const x=assess(scope,m,{...v,address:'',official:{...a,address:''}},[])
+  assert(x.locationReview && !x.bulk && x.reasons.length)
+  assert.throws(()=>forSave(x))
+  assert.equal(forSave(x,{locationConfirmed:true}).address,'')
+  assert.equal(assess(scope,m,{...base,address:'',map},[]),null)
+  assert.equal(assess(scope,m,{...v,city:'Markham'},[]),null)
+  assert.equal(phoneKey('(416) 555-0100','CA'),a.phone)
+})
+const branch={...v,address:'23 Example Rd',official:{...a,address:'23 Example Rd',phone:'+14165550102'}}
+test('04 · all same-name branches require comparison in either order',async()=>{
+  for(const pair of [[v,branch],[branch,v]]){
+    const result=await search(scope,m,{...hooks,discover:()=>pair})
+    assert.equal(result.rows.length,2)
+    for(const r of result.rows){
+      assert.equal(r.status,'branch');assert(!r.bulk)
+      assert.equal(r.locations.length,1)
+      const deps={exclusive:fn=>fn(),load:page([]),resolveChecked:()=>r.checkedRow,createOnce:b=>({...scope,...b,id:'example'})}
+      await assert.rejects(save(scope,m,[{handle:'branch'}],deps),/distinct branch/)
+      assert.equal((await save(scope,m,[{handle:'branch',choice:{distinctBranch:true}}],deps)).added,1)
+    }
+  }
+})
+test('an older record with no street supports distinct cities, ambiguous same-city matches are held',async()=>{
+  const deps={exclusive:fn=>fn(),load:page([{...row,address:'',phone:'',city:'Ottawa'}]),resolveChecked:()=>branch,
+    createOnce:b=>({...scope,...b,id:'new'})}
+  const inputs=[{handle:'h',choice:{distinctBranch:true}}]
+  assert.equal((await save(scope,m,inputs,deps)).added,1)
+  await assert.rejects(save(scope,m,inputs,{...deps,load:page([{...row,address:'',phone:''}])}),/missing address/)
+})
+test('model assertions never automatically verify a phone',()=>{
+  const r=assess(scope,m,candidateEvidence({...base,branchURL:a.url,publicPhone:a.phone,verified:true},m),[])
+  assert.equal(r.business.phoneStatus,'Needs review')
+  assert(!r.bulk);assert.throws(()=>forSave(r,{phone:'confirm'}))
+  assert.equal(forSave(r,{locationConfirmed:true,phone:'confirm'}).phoneStatus,'Confirmed')
+})
+
+export function fixture(entity='Lead'){
+  const store={Lead:[],Business:[],ContactLog:[],FinderSession:[]}
+  let clock=0,calls=0,owner='owner-a'
+  const matches=(x,q)=>Object.entries(q).every(([k,z])=>typeof z==='object'&&z?x[k]>z.$gt:x[k]===z)
+  function table(name){
+    const rows=store[name]
+    const create=async x=>{
+      const row={id:'id-'+(++clock),created_by_id:owner,updated_date:String(clock),...structuredClone(x)}
+      rows.push(row);return structuredClone(row)
+    }
+    return {create,async get(id){return structuredClone(rows.find(x=>x.id===id))},
+      async upsert([x]){return {records:[rows.find(r=>r.owner_id===x.owner_id)||await create({...x,locked:false})]}},
+      async filter(q){return {items:structuredClone(rows.filter(x=>matches(x,q))),has_more:false}},
+      async updateMany(q,patch){
+        const row=rows.find(x=>matches(x,q))
+        if(!row)return {updated:0}
+        Object.assign(row,structuredClone(patch.$set),{updated_date:String(++clock)})
+        return {updated:1}
+      }}
+  }
+  const client={auth:{me:async()=>({id:owner})},entities:{[entity]:table(entity),ContactLog:table('ContactLog')},
+    asServiceRole:{entities:{FinderSession:table('FinderSession')}},
+    integrations:{Core:{InvokeLLM:async opts=>{
+      calls++
+      if(!opts.response_json_schema)return 'I saw your repair page. Do you have room for new projects?'
+      return {businesses:[{...base,branchURL:a.url,publicPhone:a.phone}]}
+    }}}}
+  const config={entity,database:'Production',workspace:'Live',country:'CA',timeZone:'America/Toronto'}
+  const request=body=>day2(client,body,config)
+  const paid=async(action,params)=>request({...params,op:action,approved:true,...await request({op:'prepare',action,...params})})
+  return {config,store,request,paid,client,owner:x=>owner=x,calls:()=>calls}
+}
+for(const entity of ['Lead','Business'])test(entity+' · authenticated flow from search to CRM, draft, contact flags and CSV',async()=>{
+  const f=fixture(entity), {config,store,request,paid}=f
+  const records=store[entity]
+  const input={market:{...m,limit:5}}
+  assert.equal((await request({op:'list'})).total,0)
+  assert.equal(f.calls(),0)
+  const results=await paid('search',input)
+  assert.equal(results.rows.length,1)
+  const handle=results.rows[0].handle
+  const choice={locationConfirmed:true,phone:'confirm'}
+  const submit=()=>request({op:'save',items:[{handle,choice}]})
+  await assert.rejects(request({op:'save',items:[{handle}]}))
+  const attempts=await Promise.allSettled([submit(),submit()])
+  assert.equal(attempts.filter(x=>x.value?.added===1).length,1)
+  assert.equal((await submit()).skipped,1)
+  assert.equal(records.length,1)
+  assert.equal(records[0].stage,'new_lead')
+  const item=(await request({op:'list'})).rows[0]
+  assert.equal(item.name,base.name)
+  const id=item.id,version=item.version
+  const {draft}=await paid('draft',{id,observation:'Offers local repairs',publicConfirmed:true})
+  const fields={draft,review:'Fit',reason:'Local service',observation:'Offers local repairs'}
+  const saved=await request({op:'review',id,version,fields})
+  assert.equal(saved.draft,draft)
+  await assert.rejects(request({op:'review',id,version,fields}),/changed/)
+  assert.equal(store.ContactLog.length,0)
+  const date=new Date().toISOString()
+  await f.client.entities.ContactLog.create({workspace:'Live',...(entity==='Lead'?{lead_id:id,logged_at:date}:{business_id:id,contacted_at:date})})
+  const live=await request({op:'list',filter:{review:'Fit',contact:'ever'}})
+  assert.equal(live.total,1);assert(live.rows[0].today)
+  const exported=await request({op:'csv',page:'all',filter:{review:'Fit',contact:'today'}})
+  assert.equal(exported.count,1);assert(exported.csv.trim().endsWith('"Yes","Yes"'))
+  assert.equal(records[0].stage,'new_lead')
+  const before=f.calls()
+  f.owner('other')
+  assert.equal((await request({op:'list'})).total,0)
+  await assert.rejects(submit())
+  await assert.rejects(request({op:'review',id,version:saved.version,fields}))
+  f.owner('owner-a')
+  config.database='Test'
+  await assert.rejects(paid('search',input))
+  config.database='Production';config.workspace='Practice'
+  await assert.rejects(request({op:'csv',page:'all'}))
+  assert.equal(f.calls(),before)
+})
+test('a search approval cannot be reused or switched to another city',async()=>{
+  const {request}=fixture(),market={...m,limit:5}
+  const {token}=await request({op:'prepare',action:'search',market})
+  const run=market=>request({op:'search',market,approved:true,token})
+  await assert.rejects(run({...market,city:'Miami'}))
+  await run(market)
+  await assert.rejects(run(market))
+})
