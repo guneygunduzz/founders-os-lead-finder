@@ -417,3 +417,176 @@ test('page and filtered phone totals agree with CSV and drop stale evidence afte
     assert(!result.csv.includes(a.phone))
   }
 })
+
+// Day 2: equivalent markets and previously verified F3 records.
+const ontario={...m,region:'Ontario',country:'Canada'}
+test('market aliases work in both directions for candidate, official proof and manual review',()=>{
+  for(const [city,code,region,short,country] of [
+    ['Toronto','ON','Ontario','CA','Canada'],
+    ['Montréal','QC','Québec','CA','Canada'],
+    ['Tampa','FL','Florida','US','USA'],
+    ['Tampa','FL','Florida','USA','United States'],
+    ['Tampa','FL','Florida','US','United States']
+  ]){
+    const codes={...m,city,region:code,country:short},names={...m,city,region,country}
+    for(const [market,location] of [[names,codes],[codes,names]]){
+      const place={...base,...location}
+      const hit=assess(scope,market,{...place,official:{...a,...market}},[])
+      assert(hit?.bulk,JSON.stringify(market))
+      const candidate=candidateEvidence({...place,branchURL:a.url},market)
+      assert(assess(scope,market,candidate,[])?.locationReview)
+    }
+  }
+})
+test('a different country, region or city never passes market or proof checks',()=>{
+  for(const change of [{country:'US'},{region:'Quebec'},{city:'Ottawa'}]){
+    const other={...base,...change}
+    assert.equal(candidateEvidence({...other,branchURL:a.url},m),null)
+    assert.equal(assess(scope,m,{...other,official:{...a,...change}},[]),null)
+    assert.equal(assess(scope,m,{...base,official:{...a,...change}},[]),null)
+    assert.equal(match({...other,phone:''},[row]),'branch')
+  }
+})
+test('a country alias cannot prove a distinct branch when a street is missing',async()=>{
+  const saved={...row,...ontario,phone:'',address:''}
+  await assert.rejects(save(scope,m,[{handle:'same',choice:{distinctBranch:true}}],{
+    exclusive:fn=>fn(),load:page([saved]),resolveChecked:()=>v,createOnce:()=>assert.fail('ambiguous branch')
+  }),/missing address/)
+})
+
+for(const entity of ['Lead','Business']){
+  const old={workspace:'Live',...ontario,[entity==='Lead'?'business_name':'name']:base.name,
+    address:base.address,stage:'new_lead'}
+  test(entity+' · a full-name market retains all five verified code-based results through save',async()=>{
+    const f=verifiedFixture(entity)
+    const {rows}=await f.paid('search',{market:{...ontario,limit:5}})
+    assert.equal(rows.length,5)
+    assert(rows.every(r=>r.bulk))
+    const items=rows.map(({handle})=>({handle,choice:{bulk:true}}))
+    assert.deepEqual(await f.request({op:'save',items}),{added:5,skipped:0})
+    assert.equal((await f.request({op:'list'})).verifiedCount,5)
+    assert.equal(f.calls(),1)
+  })
+  test(entity+' · phone-free duplicates are caught at search and rechecked before either save path',async()=>{
+    const f=fixture(entity)
+    f.client.integrations.Core.InvokeLLM=async()=>({businesses:[{...base,branchURL:a.url}]})
+    f.config.verifyF3=async x=>({...x,official:{...a,phone:''}})
+    const {rows:[hit]}=await f.paid('search',input)
+    assert(hit.bulk)
+    const existing=await f.client.entities[entity].create(old)
+    for(const choice of [{bulk:true},{distinctBranch:true}]){
+      const result=await f.request({op:'save',items:[{handle:hit.handle,choice}]})
+      assert.deepEqual(result,{added:0,skipped:1})
+    }
+    const report=(await f.request({op:'list'})).report
+    const again=await f.paid('search',input)
+    for(const result of [report,again]){
+      assert.equal(result.savedMatches,1)
+      assert.equal(result.rows.length,0)
+    }
+    assert.deepEqual(f.store[entity],[existing])
+  })
+  const legacy={...old,website:a.url,source_url:a.url,phone_source_url:a.url,phone:a.phone,
+    phone_status:'verified',date_checked:'2026-03-02'}
+  async function checkLegacy(fields,trust,verified){
+    const f=fixture(entity)
+    f.config.trustF3Evidence=trust
+    const original=await f.client.entities[entity].create({...legacy,...fields})
+    const {rows:[item],verifiedCount}=await f.request({op:'list'})
+    const phoneStatus=verified?'Verified':'Needs review',website=verified?a.url:''
+    const websiteStatus=verified?'Website found':'Unknown'
+    assert.equal(verifiedCount,Number(verified))
+    assert.equal(item.phoneStatus,phoneStatus)
+    assert.equal(item.website,website)
+    assert.equal(item.websiteStatus,websiteStatus)
+    for(const page of [1,'all']){
+      const result=await f.request({op:'csv',page})
+      assert.equal(result.count,1)
+      assert.equal(result.verifiedCount,verifiedCount)
+      // Sources can still contain a link for manual review. Check the actual export columns.
+      const cells=result.csv.split('\r\n')[1].split(',').slice(1,5).map(cell=>cell.slice(1,-1))
+      assert.deepEqual(cells,[verified?"'"+a.phone:'',phoneStatus,website,websiteStatus])
+    }
+    assert.deepEqual(f.store[entity],[original])
+    assert.equal(f.calls(),0)
+  }
+  test(entity+' · trusted F3 official pages retain the original website in Leads and both CSV scopes',async()=>{
+    for(const phone_source_url of [a.url,a.url+'contact'])await checkLegacy({phone_source_url},true,true)
+  })
+  test(entity+' · trust, date, verified phone and matching first-party website are all required',async()=>{
+    await checkLegacy({},false,false)
+    const directory='https://directory.example/entry'
+    for(const change of [{date_checked:''},{date_checked:'invalid'},{phone_status:'confirmed'},
+      {phone_source_url:''},{phone_source_url:'https://other.example/contact'},
+      {phone_source_url:directory},{website:directory,source_url:directory,phone_source_url:directory}]){
+      await checkLegacy(change,true,false)
+    }
+  })
+}
+
+test('country-specific region codes, ISO prefixes and search scope remain distinct',async()=>{
+  const f=fixture()
+  let provider
+  const place={...base,city:'Los Angeles',region:'CA',country:'US'}
+  const request={...m,city:'Los Angeles',region:'California',country:'U.S.A.'}
+  assert(assess(scope,request,{...place,official:{...place,url:a.url,confirmed:true,checkedAt:a.checkedAt}},[]))
+  assert(!assess(scope,{...request,country:'Canada'}, {...place,official:{...a,...place}},[]))
+  assert(assess(scope,{...ontario,region:'CA-ON',country:'CAN'},v,[]))
+  assert(!assess(scope,{...ontario,region:'US-ON'},v,[]))
+  assert(!assess(scope,{...ontario,region:''},v,[]))
+  const input={...ontario,limit:5}
+  await search(scope,input,{...hooks,discover:async fields=>{provider=fields.market;return []}})
+  assert.equal(provider.country,'CA')
+  assert.equal(provider.region,'ON')
+  assert.equal(input.region,'Ontario')
+  assert.equal(input.country,'Canada')
+})
+for(const entity of ['Lead','Business']){
+  test(entity+' · an independently checked F3 site needs no phone, while untrusted sites remain review-only',async()=>{
+    const f=fixture(entity)
+    const old=await f.client.entities[entity].create({workspace:'Live',...ontario,[entity==='Lead'?'business_name':'name']:base.name,
+      website:a.url,source_url:a.url,address:base.address,date_checked:'2026-03-02',stage:'new_lead'})
+    const list=async()=> (await f.request({op:'list'})).rows[0]
+    const first=await list()
+    assert.equal(first.previousWebsite,a.url)
+    assert.equal(first.website,'')
+    assert.equal(first.websiteStatus,'Unknown')
+    f.config.verifiedF3Site=x=>x.id===old.id?a.url:''
+    const found=await list()
+    assert.equal(found.website,a.url)
+    assert.equal(found.previousWebsite,'')
+    assert.equal(found.phone,'')
+    assert.equal((await f.request({op:'list',filter:{site:'Website found'}})).total,1)
+    const csv=await f.request({op:'csv',page:'all',filter:{site:'Website found'}})
+    assert.equal(csv.count,1)
+    assert.equal(csv.verifiedCount,0)
+    assert.equal(csv.csv.split('\r\n')[1].split(',')[3],'"'+a.url+'"')
+    assert.deepEqual(f.store[entity],[old])
+    f.config.verifiedF3Site=()=>a.url+'some-other-branch'
+    assert.equal((await list()).website,'')
+    f.config.verifiedF3Site=()=>a.url
+    f.store[entity][0].date_checked=''
+    assert.equal((await list()).website,'')
+    assert.equal(f.calls(),0)
+  })
+  test(entity+' · pre-upgrade location fingerprint survives only spelling changes',async()=>{
+    const f=verifiedFixture(entity)
+    const {rows:[hit]}=await f.paid('search',input)
+    await f.request({op:'save',items:[{handle:hit.handle,choice:{bulk:true}}]})
+    const r=f.store[entity][0],legacy=JSON.parse(r.fh_finder.identity)
+    legacy[2]='ontario';legacy[3]='canada'
+    r.fh_finder.identity=JSON.stringify(legacy)
+    const read=async()=>(await f.request({op:'list'})).rows[0]
+    assert.equal((await read()).website,r.website)
+    r.country='Canada';r.region='ON'
+    assert.equal((await read()).phoneStatus,'Verified')
+    f.config.trustF3Evidence=true
+    f.config.verifiedF3Site=()=>r.website
+    r.region='Alberta'
+    const edited=await read()
+    assert.equal(edited.website,'')
+    assert.equal(edited.previousWebsite,'')
+    assert.equal(edited.phoneStatus,'Needs review')
+    assert.deepEqual(edited.evidence,[])
+  })
+}

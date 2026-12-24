@@ -1,4 +1,4 @@
-// Founders OS · Day 2 · review, draft and export, revision 1.2.0
+// Founders OS · Day 2 · review, draft and export, revision 1.2.1
 import {readAll} from './finder.mjs'
 
 function requireValue(value,message){ if(!value) throw Error(message) }
@@ -379,6 +379,7 @@ export function mountDay2(root,{request:send,profile={},scopeKey,onChange=()=>{}
   function details(row){
     return group(el('small',[row.phone,row.phoneStatus,row.websiteStatus,'Rating '+(row.rating??'—'),
       'Reviews '+(row.reviews??'—')].filter(Boolean).join(' · ')),link('Website',row.website),
+      ...(row.previousWebsite?[link('Check saved site · '+new URL(row.previousWebsite).hostname,row.previousWebsite)]:[]),
       ...(onOpenLead?[button('Open lead & log contact',()=>onOpenLead(row.id))]:[]))
   }
   function drawResults(report){
@@ -466,7 +467,7 @@ export function mountDay2(root,{request:send,profile={},scopeKey,onChange=()=>{}
     panel.replaceChildren(status)
     if(selected){panel.append(editor());return}
     const box=el('section')
-    box.append(el('h3','Find leads'),el('small','Production · Live · Check sources before adding. Use two-letter country and region codes.'),
+    box.append(el('h3','Find leads'),el('small','Production · Live · Check sources before adding. For Canada and the US, region and country names or codes both work.'),
       group(...['niche','city','region','country','limit'].map(k=>field(k[0].toUpperCase()+k.slice(1),k,market[k],
         k==='limit'?[5,10,25]:null,v=>market[k]=k==='limit'?Number(v):v))),
       group(button('Run search',async()=>{

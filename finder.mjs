@@ -1,8 +1,46 @@
-// Founders OS · Day 2 · server-side extension, revision 1.2.0
+// Founders OS · Day 2 · server-side extension, revision 1.2.1
 // Bind to a single authenticated request. Never construct a scope from client input.
 const clean = value => typeof value === 'string' ? value.trim().replace(/\s+/g,' ') : ''
 const key = s => clean(s).toLowerCase().normalize('NFD').replace(/[\p{M}]/gu,'').replace(/[^\p{L}\p{N}]/gu,'')
-const inMarket = (a,b) => ['city','region','country'].every(k=>key(a[k])===key(b[k]))
+// Normalize by field: CA is a country in country, and California only in a US region.
+const countries=new Map([
+  ['ca','CA'],['can','CA'],['canada','CA'],
+  ['us','US'],['usa','US'],['unitedstates','US'],['unitedstatesofamerica','US']
+])
+function regionIndex(country,names){
+  const aliases=new Map()
+  for(const entry of names.split('|')){
+    const [code,...labels]=entry.trim().split(':')
+    for(const name of [code,country+'-'+code,...labels])aliases.set(key(name),code)
+  }
+  return aliases
+}
+const regions=new Map([
+  ['CA',regionIndex('CA',[
+    'AB:Alberta','BC:British Columbia:Colombie-Britannique','MB:Manitoba',
+    'NB:New Brunswick:Nouveau-Brunswick','NL:Newfoundland and Labrador:Newfoundland & Labrador:Terre-Neuve-et-Labrador',
+    'NS:Nova Scotia:Nouvelle-Écosse','NT:Northwest Territories:Territoires du Nord-Ouest',
+    'NU:Nunavut','ON:Ontario','PE:Prince Edward Island:PEI:Île-du-Prince-Édouard',
+    'QC:Québec','SK:Saskatchewan','YT:Yukon:Yukon Territory'
+  ].join('|'))],
+  ['US',regionIndex('US',[
+    'AL:Alabama','AK:Alaska','AZ:Arizona','AR:Arkansas','CA:California','CO:Colorado',
+    'CT:Connecticut','DE:Delaware','DC:District of Columbia:Washington DC','FL:Florida',
+    'GA:Georgia','HI:Hawaii','ID:Idaho','IL:Illinois','IN:Indiana','IA:Iowa','KS:Kansas',
+    'KY:Kentucky','LA:Louisiana','ME:Maine','MD:Maryland','MA:Massachusetts','MI:Michigan',
+    'MN:Minnesota','MS:Mississippi','MO:Missouri','MT:Montana','NE:Nebraska','NV:Nevada',
+    'NH:New Hampshire','NJ:New Jersey','NM:New Mexico','NY:New York','NC:North Carolina',
+    'ND:North Dakota','OH:Ohio','OK:Oklahoma','OR:Oregon','PA:Pennsylvania','RI:Rhode Island',
+    'SC:South Carolina','SD:South Dakota','TN:Tennessee','TX:Texas','UT:Utah','VT:Vermont',
+    'VA:Virginia','WA:Washington','WV:West Virginia','WI:Wisconsin','WY:Wyoming',
+    'PR:Puerto Rico','GU:Guam','AS:American Samoa','MP:Northern Mariana Islands','VI:US Virgin Islands'
+  ].join('|'))]
+])
+const countryCode=value=>countries.get(key(value))||clean(value)
+const regionCode=(region,country)=>regions.get(countryCode(country))?.get(key(region))||clean(region)
+const sameCountry=(a,b)=>key(countryCode(a))===key(countryCode(b))
+const inMarket=(a,b)=>key(a.city)===key(b.city) && sameCountry(a.country,b.country) &&
+  key(regionCode(a.region,a.country))===key(regionCode(b.region,b.country))
 function check(ok,msg){ if(!ok) throw new Error(msg) }
 function live(scope) {
   check(scope?.owner && scope.workspace==='Live' && scope.database==='Production','Check Production and Live.')
@@ -80,9 +118,11 @@ function market(input) {
     check(value.length<=100 && (field==='region' || key(value)),'Confirm the market.')
     m[field]=value
   }
+  m.country=countryCode(m.country)
+  m.region=regionCode(m.region,m.country)
   return m
 }
-// Adapter supplies canonical ISO country and region codes and normalizes phone numbers to E.164.
+// The adapter supplies E.164 phones. Normalize old and new locations at comparison time.
 export function match(row, existing) {
   if(row.phone && existing.some(x=>x.phone===row.phone)) return 'duplicate'
   const similar=existing.filter(x=>key(x.name)===key(row.name))
@@ -244,7 +284,7 @@ export async function save(scope,input,handles,{exclusive,resolveChecked,load,cr
       if(item.status==='branch'){
         const other=[...saved.filter(x=>key(x.name)===key(item.business.name)),...(row.peers||[])]
         check(other.length && other.every(x=>key(x.city) && key(x.country) &&
-          (key(x.city)!==key(item.business.city) || key(x.country)!==key(item.business.country) ||
+          (key(x.city)!==key(item.business.city) || !sameCountry(x.country,item.business.country) ||
            (streetKey(x.address) && streetKey(item.business.address) && streetKey(x.address)!==streetKey(item.business.address)))),
           'Check both branch addresses. Complete the missing address in Leads or verify a different city first.')
       }
@@ -267,7 +307,7 @@ export const profiles={
 export function phoneKey(input,country) {
   const value=clean(input), digits=value.replace(/\D/g,'')
   if(!digits)return ''
-  if(/^(?:CA|US|Canada|United States|USA)$/i.test(country)&&digits.length===10)return '+1'+digits
+  if(['CA','US'].includes(countryCode(country))&&digits.length===10)return '+1'+digits
   if(digits.length===11&&digits.startsWith('1'))return '+'+digits
   if(value.startsWith('00'))return '+'+digits.slice(2)
   return value.startsWith('+')?'+'+digits:digits
@@ -275,6 +315,22 @@ export function phoneKey(input,country) {
 const labels={verified:'Verified',confirmed:'Confirmed',needs_review:'Needs review',no_phone:'No phone found'}
 function places(row) {
   return {city:clean(row.city),region:clean(row.region),country:clean(row.country)}
+}
+// A 1.2.0 fingerprint used the original spelling. Only allow equivalent
+// place spellings to change. Any actual branch, phone or site edit still invalidates it.
+function identity(name,loc,address,phone,site){
+  return JSON.stringify([key(name),key(loc.city),key(regionCode(loc.region,loc.country)),
+    key(countryCode(loc.country)),key(address),phone,clean(site)])
+}
+function matchesIdentity(saved,current){
+  if(!saved || typeof saved!=='string')return false
+  if(saved===current)return true
+  try {
+    const parts=JSON.parse(saved)
+    if(!Array.isArray(parts)||parts.length!==7||parts.some(x=>typeof x!=='string'))return false
+    const [name,city,region,country,address,phone,site]=parts
+    return identity(name,{city,region,country},address,phone,site)===current
+  }catch{return false}
 }
 export function bindRecords(client,scope,config) {
   live(scope)
@@ -291,37 +347,41 @@ export function bindRecords(client,scope,config) {
   const toLead=x=>{
     const meta=x.fh_finder||{}, loc=places(x)
     const phone=phoneKey(x.phone,loc.country||config.country)
-    const aligned=!!meta.identity && meta.identity===identity(x[map.name],loc,x.address,phone,x.website)
+    const aligned=matchesIdentity(meta.identity,identity(x[map.name],loc,x.address,phone,x.website))
     const phoneSource=officialURL(x.phone_source_url),site=officialURL(x.website)
     const validPhone=labels[x.phone_status]==='Verified' && /^\+[1-9]\d{6,14}$/.test(phone) && !!phoneSource
-    const legacy=!meta.identity && config.trustF3Evidence===true && validPhone &&
-      (!x.website || site && source(site).publisher===source(phoneSource).publisher) &&
-      !!clean(x.date_checked) && Number.isFinite(Date.parse(x.date_checked))
+    const oldRow=!meta.identity && !meta.handle
+    const dated=oldRow && !!clean(x.date_checked) && Number.isFinite(Date.parse(x.date_checked))
+    const siteHost=href=>new URL(href).hostname.toLowerCase().replace(/^www\./,'').replace(/\.$/,'')
+    const legacy=dated && config.trustF3Evidence===true && validPhone &&
+      (!x.website || site && siteHost(site)===siteHost(phoneSource))
+    // A known phone alone cannot verify a different page. Require the exact
+    // checked website or an independent server lookup of an existing proof.
+    const legacySite=dated && !!site && (
+      (legacy && (site===phoneSource || site===officialURL(x.source_url))) ||
+      (typeof config.verifiedF3Site==='function' && officialURL(config.verifiedF3Site(x))===site))
     const evidence=aligned && Array.isArray(meta.evidence) ? meta.evidence.filter(p=>url(p?.url)).map(p=>({
       url:url(p.url),checkedAt:clean(p.checkedAt),reviewOnly:p.reviewOnly===true
     })) : []
-    // F3 source links are for the owner to open before drafting. They do not
-    // grant a phone or website badge. Never reuse stale evidence after an edit.
-    if(!meta.identity){
+    // Preserve unverified F3 links for review without granting an official badge.
+    if(oldRow){
       for(const link of new Set([x.source_url,x.phone_source_url,x.website].map(url).filter(Boolean))){
-        const trusted=legacy && link===phoneSource
+        const trusted=(legacy && link===phoneSource)||(legacySite && link===site)
         evidence.push({url:link,checkedAt:trusted?x.date_checked:'',reviewOnly:!trusted})
       }
     }
     const verified=aligned && validPhone && meta.phoneStatus==='Verified' && phoneSource===site &&
       evidence.some(p=>!p.reviewOnly && p.url===phoneSource && Number.isFinite(Date.parse(p.checkedAt)))
-    const siteFound=aligned && !!site && evidence.some(p=>p.url===site) && (meta.websiteChecked===true || verified)
+    const siteFound=legacySite || (aligned && !!site && evidence.some(p=>p.url===site) && (meta.websiteChecked===true || verified))
     return {...base(x),...loc,name:x[map.name],niche:x.niche,stage:x.stage,address:x.address,
       phone,phoneStatus:phone?(verified||legacy?'Verified':aligned && x.phone_status==='confirmed'?'Confirmed':'Needs review'):
         aligned&&meta.phoneStatus==='Needs review'?'Needs review':'No phone found',
+      previousWebsite:oldRow && !siteFound ? site : '',
       website:siteFound?site:'',websiteStatus:siteFound?'Website found':
         aligned && ['No website','Not found'].includes(meta.websiteStatus)?meta.websiteStatus:'Unknown',
       rating:aligned?meta.rating:null,reviews:aligned?meta.reviews:null,evidence,finderHandle:aligned?meta.handle:undefined,
       review:({fit:'Fit',skip:'Skip'})[x[map.fit]]||'Review',reason:x[map.why]||'',observation:x[map.obs]||'',
       draft:x[map.message]||'',notes:x.notes,email:x.email}
-  }
-  function identity(name,loc,address,phone,site){
-    return JSON.stringify([key(name),key(loc.city),key(loc.region),key(loc.country),key(address),phone,clean(site)])
   }
   const pages=(table,transform)=>async cursor=>{
     const result=await table.filter(owned,cursor?{limit:200,cursor}:{limit:200,sort:'-created_date'})

@@ -1,4 +1,4 @@
-# Founders OS · Lead Finder 1.2.0
+# Founders OS · Lead Finder 1.2.1
 
 Workshop Day 2 upgrades the **existing** private Founders OS. Keep the public agency site separate. Keep the original app URL, its one business table, saved IDs, calendar, profile, contact history, Pipeline, theme and four tabs.
 
@@ -12,6 +12,8 @@ Keep your Founders OS open. Use the three Academy prompts in order. You don't ne
 
 In Practice, use the example export preview. In Live, only Verified phone numbers export. Review text stays private by default. Read the file before sharing. Do not put passwords or client records in chat.
 
+For Canada and the US you can enter your region and country as names or codes. An older website that still needs checking appears under **Check saved site**. Only a confirmed official website belongs in the Website URL column of the CSV.
+
 ## Integration for the app editor
 
 Use the matching backend and frontend below. These are project files, not more student prompts. Do not deploy during setup. This is an in-place extension. It cannot know an arbitrary generated project's custom fields automatically.
@@ -23,6 +25,8 @@ Do the following checks yourself, silently. Tell the student only whether the or
 - Reuse the owner settings row even after Skip. The server must retain an active workspace and a private scope revision without requiring a name, market or daily goal. If upgrading a project with no profile, reuse its trusted workspace settings or initialize the settings from the existing confirmed workspace when the owner first opens Today. Do not infer Live from missing state.
 - Set finder_epoch to a fresh random value on the owner settings row when the owner changes account, workspace or data environment, including a return to a previous one. Clear stale approvals, drafts and search results on those changes and logout. Always refresh the settings before remount. Bind the actual owner and workspace on the server. If no epoch exists, use the settings revision only when it changes on every transition. Never accept a scope key from a browser as proof.
 - Use the existing F3 verifier when available. Map older public sources without reusing stale badges. Require source review before generating a draft. Keep a directory in Sources. It is not the business website. A site-less listing needs an independently confirmed second publisher and individual confirmation.
+- Pass city, region and country as separate fields. Use the same comparison rules for profile inputs, manual edits, provider results, proofs and stored rows. Canadian provinces and territories and US states normalize within their own country. Never infer missing locations from phone numbers. Do not rewrite the original profile or import old records again.
+- Keep the original F3 website, source_url, phone_source_url and date_checked. Bind a server-only synchronous config.verifiedF3Site(record) to an existing verified source index if available. Return the exact checked HTTPS website only for a current match on owner, workspace, record, branch, URL and date. No network lookup on list or export. Otherwise return an empty string. This works independently of the phone. When config.trustF3Evidence is explicitly enabled for trusted historical records, a dated verified phone page can also support the matching exact site if the site equals the phone source or the official source on that host. Never enable this flag solely because a user-editable field says verified. Without proof retain the link for review only. Never fall back to legacy proof after a Day 2 record was edited.
 - For Practice, keep the existing three fixtures and local-only draft editor. Show an on-screen sample of both export scopes using fictional values. Never export Practice data or call paid providers. Preserve the existing controls on the original business record for manual contact, Undo, booking and stage changes.
 
 - In finder.mjs, choose **Lead** for business_name, lead_id and logged_at, or **Business** for name, business_id and contacted_at. Both use the existing ContactLog. Verify the actual names, stage value, owner checks and undo representation. Map any different field in profiles and bindRecords. Never introduce both stores.
