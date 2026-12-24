@@ -190,7 +190,7 @@ export function fixture(entity='Lead'){
       if(!opts.response_json_schema)return 'I saw your repair page. Do you have room for new projects?'
       return {businesses:[{...base,branchURL:a.url,publicPhone:a.phone}]}
     }}}}
-  const config={entity,database:'Production',workspace:'Live',country:'CA',timeZone:'America/Toronto'}
+  const config={entity,scopeKey:'live-a',database:'Production',workspace:'Live',country:'CA',timeZone:'America/Toronto'}
   const request=body=>day2(client,body,config)
   const paid=async(action,params)=>request({...params,op:action,approved:true,...await request({op:'prepare',action,...params})})
   return {config,store,request,paid,client,owner:x=>owner=x,calls:()=>calls}
@@ -247,4 +247,173 @@ test('a search approval cannot be reused or switched to another city',async()=>{
   await assert.rejects(run({...market,city:'Miami'}))
   await run(market)
   await assert.rejects(run(market))
+})
+
+// Day 2 regression checks. All data and integration responses are synthetic.
+const input={market:{...m,limit:5}}
+function verifiedFixture(entity,failAt=-1){
+  const f=fixture(entity)
+  const candidates=Array.from({length:5},(_,i)=>({...m,name:'Example '+i,address:(12+i)+' Example Street',
+    publicPhone:'+1416555010'+i,branchURL:'https://branch'+i+'.example/'}))
+  let calls=0
+  f.client.integrations.Core.InvokeLLM=async()=>{calls++;return {businesses:candidates}}
+  f.config.verifyF3=async x=>{
+    if(x.name==='Example '+failAt)throw Error('PRIVATE_TIMEOUT')
+    return {...x,official:{...x,confirmed:true,checkedAt:a.checkedAt,url:x.branchURL,phone:x.publicPhone}}
+  }
+  return {...f,calls:()=>calls}
+}
+test('manual location approval alone never exports an assumed official site or phone',async()=>{
+  const f=fixture()
+  const {rows:[hit]}=await f.paid('search',input)
+  assert.equal(hit.websiteCandidate,a.url)
+  assert(!hit.business.website)
+  await f.request({op:'save',items:[{handle:hit.handle,choice:{locationConfirmed:true,phone:'blank'}}]})
+  const {rows:[item],verifiedCount}=await f.request({op:'list'})
+  assert(!item.website)
+  assert.equal(verifiedCount,0)
+  const {csv}=await f.request({op:'csv',page:'all'})
+  assert(!csv.includes(a.phone))
+  assert(!csv.includes('"Website found"'))
+  const manual=assess(scope,m,candidateEvidence({...base,branchURL:a.url},m),[])
+  assert.equal(forSave(manual,{locationConfirmed:true,websiteConfirmed:true}).website,a.url)
+})
+test('a directory is not an official site and www aliases are one publisher',()=>{
+  const directory='https://www.bbb.org/example'
+  assert.equal(assess(scope,m,{...v,official:{...a,url:directory}},[]),null)
+  assert.equal(assess(scope,m,candidateEvidence({...base,branchURL:directory,publicPhone:a.phone},m),[]),null)
+  const second={...a,url:'https://www.map.example/listing',independent:true}
+  assert.equal(assess(scope,m,{...base,map,second},[]),null)
+  assert.equal(assess(scope,m,candidateEvidence({...base,mapURL:map.url,otherURL:second.url},m),[]),null)
+})
+test('a distinct-branch checkbox cannot bypass a duplicate address without phones',async()=>{
+  for(const [full,short] of [['Street','St.'],['Road','Rd'],['Avenue','Ave.']]){
+    const saved={...row,address:'12 Example '+full,phone:''}
+    const place={...base,address:'12 Example '+short}
+    const hit={...place,official:{...a,...place,phone:''}}
+    assert.equal(assess(scope,m,hit,[saved]).status,'duplicate')
+    const result=await save(scope,m,[{handle:'same',choice:{distinctBranch:true}}],{
+      exclusive:fn=>fn(),load:page([saved]),resolveChecked:()=>hit,createOnce:()=>assert.fail('duplicate write')})
+    assert.deepEqual(result,{added:0,skipped:1})
+  }
+})
+test('one verification timeout preserves four verified rows without another paid round',async()=>{
+  const f=verifiedFixture('Lead',2)
+  const result=await f.paid('search',input)
+  assert.equal(result.rows.length,4)
+  assert(result.rows.every(hit=>hit.bulk && hit.business.phoneStatus==='Verified' && hit.business.name!=='Example 2'))
+  assert.equal(result.verificationIssues,1)
+  assert(!JSON.stringify(result).includes('PRIVATE_TIMEOUT'))
+  assert.equal((await f.request({op:'list'})).report.verificationIssues,1)
+  assert.equal(f.calls(),1)
+})
+test('a skipped time zone uses the device zone and a missing fallback asks for one',async()=>{
+  const f=fixture()
+  f.config.timeZone=''
+  await assert.rejects(f.request({op:'list'}),/time.?zone/i)
+  f.config.deviceTimeZone='America/Toronto'
+  assert.equal((await f.request({op:'list'})).total,0)
+  assert.equal((await f.request({op:'csv',page:'all'})).count,0)
+  assert.equal(f.calls(),0)
+})
+test('a new Live session cannot reuse a previous approval, search result or handle',async()=>{
+  const f=fixture()
+  const {rows:[hit]}=await f.paid('search',input)
+  const {token}=await f.request({op:'prepare',action:'search',...input})
+  const before=f.calls()
+  // The host rotates the epoch even when no Day 2 request ran during Practice.
+  f.config.scopeKey='live-b'
+  await assert.rejects(f.request({op:'list',scopeKey:'live-a'}))
+  assert(!(await f.request({op:'list'})).report)
+  await assert.rejects(f.request({op:'search',approved:true,token,...input}))
+  await assert.rejects(f.request({op:'save',items:[{handle:hit.handle,choice:{locationConfirmed:true,phone:'blank'}}]}))
+  assert.equal(f.store.Lead.length,0)
+  assert.equal(f.calls(),before)
+})
+for(const entity of ['Lead','Business']){
+  test(entity+' · newly saved results leave eligibility immediately and export once',async()=>{
+    const f=verifiedFixture(entity)
+    const {rows}=await f.paid('search',input)
+    const items=rows.map(({handle})=>({handle,choice:{bulk:true}}))
+    assert.equal(items.length,5)
+    assert.equal((await f.request({op:'save',items:[items[0]]})).added,1)
+    const afterOne=await f.request({op:'list'})
+    assert.equal(afterOne.report.rows.length,4)
+    assert.equal(afterOne.report.savedMatches,1)
+    assert(!afterOne.report.rows.some(r=>r.handle===items[0].handle))
+    assert.equal((await f.request({op:'save',items})).added,4)
+    const afterBulk=await f.request({op:'list'})
+    assert.equal(afterBulk.report.rows.length,0)
+    assert.equal(afterBulk.report.savedMatches,5)
+    assert.equal(afterBulk.verifiedCount,5)
+    assert.equal(afterBulk.pageVerifiedCount,5)
+    assert.equal(afterBulk.report.phoneCounts.Verified,0)
+    assert.equal((await f.request({op:'save',items})).added,0)
+    assert.equal(f.store[entity].length,5)
+    for(const page of [1,'all']){
+      const exported=await f.request({op:'csv',page})
+      assert.equal(exported.count,5)
+      assert.equal(exported.verifiedCount,5)
+      assert.equal(exported.csv.split(a.phone).length,2)
+    }
+    assert.equal(f.calls(),1)
+  })
+  test(entity+' · an earlier F3 record can be reviewed in place without upgrading an untrusted number',async()=>{
+    const f=fixture(entity)
+    const old=await f.client.entities[entity].create({workspace:'Live',...m,[entity==='Lead'?'business_name':'name']:a.name,
+      website:a.url,source_url:a.url,phone_source_url:a.url+'contact',phone:a.phone,phone_status:'verified',stage:'new_lead'})
+    const {rows:[item],verifiedCount}=await f.request({op:'list'})
+    assert.equal(item.id,old.id)
+    assert.equal(verifiedCount,0)
+    assert(item.evidence.some(e=>e.reviewOnly && e.url===a.url))
+    const details={id:item.id,observation:'Local repair service'}
+    await assert.rejects(f.request({op:'prepare',action:'draft',...details}))
+    assert.equal(f.calls(),0)
+    assert(shortQuestion((await f.paid('draft',{...details,publicConfirmed:true})).draft))
+    assert.equal(f.calls(),1)
+    assert.deepEqual(f.store[entity],[old])
+    assert.equal(f.store.ContactLog.length,0)
+    assert(!(await f.request({op:'csv',page:'all'})).csv.includes(a.phone))
+    f.store[entity][0].niche=''
+    await assert.rejects(f.request({op:'prepare',action:'draft',...details,publicConfirmed:true}))
+    assert.equal(f.calls(),1)
+  })
+}
+test('a Practice request clears an active batch and approval before returning to Live',async()=>{
+  const f=fixture()
+  await f.paid('search',input)
+  const {token}=await f.request({op:'prepare',action:'search',...input})
+  const before=f.calls()
+  f.config.workspace='Practice'
+  await assert.rejects(f.request({op:'list'}))
+  f.config.workspace='Live'
+  assert(!(await f.request({op:'list'})).report)
+  await assert.rejects(f.request({op:'search',approved:true,token,...input}))
+  assert.equal(f.calls(),before)
+})
+test('a changed record invalidates a pending draft approval before any charge',async()=>{
+  const f=fixture()
+  const lead=await f.client.entities.Lead.create({workspace:'Live',...m,business_name:base.name,source_url:a.url})
+  const details={id:lead.id,observation:'Repair service',publicConfirmed:true}
+  const {token}=await f.request({op:'prepare',action:'draft',...details})
+  await f.client.entities.Lead.updateMany({id:lead.id},{$set:{business_name:'Changed example'}})
+  await assert.rejects(f.request({op:'draft',token,approved:true,...details}))
+  assert.equal(f.calls(),0)
+})
+test('page and filtered phone totals agree with CSV and drop stale evidence after an edit',async()=>{
+  const f=verifiedFixture('Lead')
+  const {rows}=await f.paid('search',input)
+  await f.request({op:'save',items:rows.map(({handle})=>({handle,choice:{bulk:true}}))})
+  for(let i=0;i<23;i++)await f.client.entities.Lead.create({workspace:'Live',...m,business_name:'Other '+i})
+  await f.client.entities.Lead.updateMany({id:f.store.Lead[0].id},{$set:{phone:'+14165550199'}})
+  const views=await Promise.all([1,2].map(page=>f.request({op:'list',page})))
+  assert.equal(views[0].total,28)
+  assert.equal(views[0].verifiedCount,4)
+  assert.equal(views[0].pageVerifiedCount+views[1].pageVerifiedCount,4)
+  for(const page of [1,2,'all']){
+    const result=await f.request({op:'csv',page})
+    assert.equal(result.verifiedCount,page==='all'?4:views[page-1].pageVerifiedCount)
+    assert(!result.csv.includes('+14165550199'))
+    assert(!result.csv.includes(a.phone))
+  }
 })

@@ -1,16 +1,16 @@
-# Founders OS · Lead Finder 1.1.0
+# Founders OS · Lead Finder 1.2.0
 
 Workshop Day 2 upgrades the **existing** private Founders OS. Keep the public agency site separate. Keep the original app URL, its one business table, saved IDs, calendar, profile, contact history, Pipeline, theme and four tabs.
 
 ## For students
 
-Use only the three prompts in your Academy guide, in order, in the same app. No GitHub account, installation in Terminal, API key or second app is needed. If the editor cannot read the four files, attach the matching Academy text file instead. Stop if either the source or the existing app mapping is unclear. Never paste a password or private lead into chat.
+Keep your Founders OS open. Use the three Academy prompts in order. You don't need a GitHub login, a new app or a key.
 
-1. **Discuss** · Confirm version 1.1.0, the existing store, the modules and one actual test. No edits or charges for a lead search in this step.
-2. **Build A** · Add the search interface in Leads. Test Practice before using Live. If your niche changed on Day 1, edit Today → Edit profile or override a single search. Check the exact local page yourself. If an address is missing, check the source individually. Resolve unclear locations before adding. A same-name business must be a distinct branch. Complete an older incomplete address in Leads first if needed.
-3. **Build B** · Enable reviews, unsent drafts and both exports. In the two CSVs, yesterday's contact alone gives No for Contacted today and Yes for Has contact history. Only Verified numbers export. Individually Confirmed numbers remain on the record. Review text and drafts are omitted by default. Even if included, some fields are withheld for privacy. Inspect the file before sharing.
+1. **Check** · In the same project, confirm your previous business and booking are still there. If the editor cannot read this kit, attach the Academy text file instead.
+2. **Find** · Start with Practice. If you choose a real search, check the market and credit warning first. Open the source before saving. Some results need your individual review.
+3. **Make it yours** · Pick one business and rewrite the first line of its draft in your own words. Save it, reopen it and find that business in Pipeline. Nothing is sent.
 
-Example records belong in Practice. Never publish or run paid checks automatically. Keep sign-in required. Your live search and AI drafts need integration credits. A working demo is only a rehearsal.
+In Practice, use the example export preview. In Live, only Verified phone numbers export. Review text stays private by default. Read the file before sharing. Do not put passwords or client records in chat.
 
 ## Integration for the app editor
 
@@ -18,10 +18,17 @@ Use the matching backend and frontend below. These are project files, not more s
 
 ### A. Map the project before writing
 
+Do the following checks yourself, silently. Tell the student only whether the original project is ready, or give one next action. Do not ask them to inspect code, schema names, versions or test output.
+
+- Reuse the owner settings row even after Skip. The server must retain an active workspace and a private scope revision without requiring a name, market or daily goal. If upgrading a project with no profile, reuse its trusted workspace settings or initialize the settings from the existing confirmed workspace when the owner first opens Today. Do not infer Live from missing state.
+- Set finder_epoch to a fresh random value on the owner settings row when the owner changes account, workspace or data environment, including a return to a previous one. Clear stale approvals, drafts and search results on those changes and logout. Always refresh the settings before remount. Bind the actual owner and workspace on the server. If no epoch exists, use the settings revision only when it changes on every transition. Never accept a scope key from a browser as proof.
+- Use the existing F3 verifier when available. Map older public sources without reusing stale badges. Require source review before generating a draft. Keep a directory in Sources. It is not the business website. A site-less listing needs an independently confirmed second publisher and individual confirmation.
+- For Practice, keep the existing three fixtures and local-only draft editor. Show an on-screen sample of both export scopes using fictional values. Never export Practice data or call paid providers. Preserve the existing controls on the original business record for manual contact, Undo, booking and stage changes.
+
 - In finder.mjs, choose **Lead** for business_name, lead_id and logged_at, or **Business** for name, business_id and contacted_at. Both use the existing ContactLog. Verify the actual names, stage value, owner checks and undo representation. Map any different field in profiles and bindRecords. Never introduce both stores.
 - Reuse the existing workspace field and exact value in both tables. Keep the profile's active workspace current on the server when switching. If Live and Practice cannot be proven isolated, stop. Do not tag unknown rows as Live, copy Test records into Production or reassign ownership.
 - Preserve the existing owner-only server rules, including checks on edits. Maintain manual create, edit and import duplicate guards. Normalize phone numbers with the project's phone parser to international format. Route all competing manual writes through the same per-owner lock in finderSession.exclusive. Do not nest locks.
-- Reuse name, niche, city, phone, website and stage fields. Add only missing optional string fields region, country, address, source_url, phone_source_url, phone_status, plus fh_finder (object for identity, rating, reviews, websiteStatus, phoneStatus and evidence). Preserve existing higher quality facts. Map phone_status values verified, confirmed, no_phone and needs_review. In Leads allow editing incomplete addresses. Clear stale evidence after identity changes.
+- Reuse name, niche, city, phone, website and stage fields. Add only missing optional string fields region, country, address, source_url, phone_source_url, phone_status, plus fh_finder (object for identity, handle, websiteChecked, rating, reviews, websiteStatus, phoneStatus and evidence). Preserve existing higher quality facts. Map phone_status values verified, confirmed, no_phone and needs_review. In Leads allow editing incomplete addresses. Clear stale evidence after identity changes.
 - Part B also needs the four review fields in the selected profile. Lead uses fit_status, fit_reason, observation, outreach_draft. Business uses review_rating, review_reason, public_observation, draft_message. Review values are fit, review, skip. Never infer a real contact from a saved draft or a stage change.
 - Use an authenticated SDK supporting cursor filter, upsert and single-ID conditional updateMany. Verify those capabilities before enabling writes. The following server-only entity is a short-lived search cache and write lock. It is not a second business list. No browser role gets direct access. Reuse an existing equivalent when present.
 
@@ -54,7 +61,7 @@ The ready entry below targets Lead, Profile.active_workspace and the Live worksp
 
 ```js
 import {createClientFromRequest} from 'npm:@base44/sdk'
-import {day2} from './review.js'
+import {day2,day2Error} from './review.js'
 export default async function handle(req) {
   const reply=(data,status=200)=>Response.json(data,{status,headers:{'Cache-Control':'no-store'}})
   if(req.method!=='POST')return reply({error:'POST required'},405)
@@ -68,21 +75,22 @@ export default async function handle(req) {
     if(!env && input.productionChecked!==true)return reply({error:'Confirm Production'},403)
     const page=await client.entities.Profile.filter({created_by_id:me.id},{limit:2})
     const profile=page.items?.[0]
-    if(page.items?.length!==1 || page.has_more || profile?.created_by_id!==me.id ||
-      profile.active_workspace!=='Live')return reply({error:'Check profile and Live'},403)
+    if(!profile)return reply({error:'Open Today and save your workspace settings first.'},403)
+    if(page.items?.length!==1 || page.has_more || profile.created_by_id!==me.id ||
+      profile.active_workspace!=='Live' || !(profile.finder_epoch||profile.updated_date))
+      return reply({error:'Check your active workspace in Today.'},403)
     const config={entity:'Lead',workspace:'Live',database:'Production',
+      scopeKey:JSON.stringify([me.id,'Live',profile.finder_epoch||profile.updated_date]),
+      deviceTimeZone:typeof input.deviceTimeZone==='string'?input.deviceTimeZone.slice(0,100):undefined,
       country:profile.country,timeZone:profile.time_zone,workspaceField:'workspace',workspaceValue:'Live'}
     return reply(await day2(client,input,config))
   } catch(e) {
-    const message=String(e?.message||'')
-    if(message.startsWith('Record changed'))return reply({error:'Record changed. Reload first.'})
-    if(message.startsWith('Check both branch'))return reply({error:'Check both branch addresses first.'})
-    return reply({error:'Check the workspace, permissions and source details.'})
+    return reply({error:day2Error(e)})
   }
 }
 ```
 
-Use the existing independently verified F3 evidence adapter if available by setting config.verifyF3(candidate, market) to an async function returning a checked row, {rejected:true} for rejected evidence or null if manual review is needed. No extra paid calls on save. Each proof must carry matching name, city, region and country, checkedAt, URL in url, confirmed and the address if known. Only an independently verified official branch may provide a Verified phone. Leave trustF3Evidence off unless the server has validated its previous phone badges. Do not trust AI or browser flags. The built-in manual path allows the owner to inspect public sources, confirms individually, and never assigns Verified. Check all facts. Do not save if sources disagree. A map and independent second listing can confirm location only.
+Use the existing independently verified F3 evidence adapter if available by setting config.verifyF3(candidate, market) to an async function returning a checked row, {rejected:true} for rejected evidence or null if manual review is needed. Failure of an individual check preserves other candidates. No extra paid calls on save. Each proof must carry matching name, city, region and country, checkedAt, URL in url, confirmed and the address if known. Only an independently verified official branch may provide a Verified phone. Leave trustF3Evidence off unless the server has validated its previous phone badges. Do not trust AI or browser flags. The built-in manual path asks the owner to inspect the local evidence, separately confirm an official website where applicable and review the phone. It never assigns Verified. Check all facts. Do not save if sources disagree. A map and independent second listing can confirm location only.
 
 ### src/components/FoundersFinder.jsx
 
@@ -91,27 +99,30 @@ Copy the exported mountDay2 function after CLIENT START in review.mjs into src/c
 ```jsx
 import React,{useEffect,useRef} from 'react'
 import {mountDay2} from './mountDay2'
-export function FoundersFinder({base44,userId,profile,workspace,database,productionChecked=false,onChange,part='A'}) {
+export function FoundersFinder({base44,userId,profile,workspace,database,productionChecked=false,onChange,onOpenLead,part='A'}) {
   const root=useRef(null)
-  const enabled=userId && workspace==='Live' && (database==='Production' ||
+  const hasSettings=!!(profile?.finder_epoch||profile?.updated_date)
+  const enabled=userId && hasSettings && workspace==='Live' && (database==='Production' ||
     (database==='Unknown' && productionChecked===true))
   useEffect(()=>{
     if(!enabled || !root.current)return
+    const deviceTimeZone=Intl.DateTimeFormat().resolvedOptions().timeZone
     const panel=mountDay2(root.current,{
-      profile,scopeKey:JSON.stringify([userId,database,workspace]),onChange,part,
+      profile:profile||{},scopeKey:JSON.stringify([userId,workspace,profile?.finder_epoch||profile?.updated_date]),onChange,onOpenLead,part,
       request:async body=>{
-        const result=await base44.functions.invoke('foundersFinder',{...body,productionChecked:true})
+        const result=await base44.functions.invoke('foundersFinder',{...body,deviceTimeZone,productionChecked:true})
         if(result.data?.error)throw Error(result.data.error)
         return result.data
       }
     })
     return ()=>panel.dispose()
-  },[enabled,userId,workspace,database,base44,part,profile?.niche,profile?.city,profile?.region,profile?.country,onChange])
+  },[enabled,userId,workspace,database,base44,part,profile?.niche,profile?.city,profile?.region,profile?.country,profile?.finder_epoch,profile?.updated_date,onChange,onOpenLead])
+  if(userId && workspace==='Live' && !hasSettings)return <p>Open Today and save your workspace settings first.</p>
   return enabled?<div ref={root}/>:null
 }
 ```
 
-Keep Production confirmation in memory, cleared on account, workspace or database changes. Never enable on known Test. Disconnect the panel and clear scoped draft storage on logout. A blocked or interrupted save must be inspected before retry, never forcibly unlock an active writer. Search results are usable for 20 minutes and replaced on the next search. No automatic retries, messages, scheduling or record deletion.
+Provide a stable onOpenLead(id) that opens the existing lead editor and restores filters on return. Keep Production confirmation in memory, cleared on account, workspace or database changes. Never enable on known Test. Disconnect the panel and clear scoped draft storage on logout. A blocked or interrupted save must be inspected before retry, never forcibly unlock an active writer. Search results are usable for 20 minutes and replaced on the next search. No automatic retries, messages, scheduling or record deletion.
 
 ### Acceptance checks
 
