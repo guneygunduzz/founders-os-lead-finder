@@ -17,9 +17,16 @@ function fixture(businesses = [], initial = []) {
   const rows = structuredClone(initial)
   const calls = [], batches = [], patches = [], filters = []
   const prospect = {
-    async filter(where, options) {
-      assert.equal(where.created_by_id, account)
-      filters.push(where)
+    // Simulate an app where the server authorizes a mix of private and shared rows.
+    async get(id) {
+      const row = rows.find(r => r.id === id)
+      if (account !== 'me' || !row) throw new Error('Access denied')
+      return structuredClone(row)
+    },
+    async list(options) {
+      if (account !== 'me') throw new Error('Access denied')
+      assert.deepEqual(Object.keys(options).sort(), options.cursor ? ['cursor', 'limit'] : ['limit', 'sort'])
+      filters.push(options)
       const start = Number(options.cursor || 0)
       const more = start + 1 < rows.length
       return {
@@ -36,9 +43,10 @@ function fixture(businesses = [], initial = []) {
       return created
     },
     async update(id, patch) {
+      if (account !== 'me' || id === 'readonly') throw new Error('Access denied')
       patches.push({ id, patch })
       const row = rows.find(r => r.id === id)
-      assert.equal(row.created_by_id, account)
+      assert.ok(row)
       return Object.assign(row, patch)
     }
   }
@@ -58,9 +66,9 @@ test('invalid inputs and unreadable lists fail before a paid request', async () 
   for (const change of [{ industry: ' ' }, { location: '\t' }, { industry: {} }]) {
     await assert.rejects(api.search({ ...query, ...change }))
   }
-  prospect.filter = async () => null
+  prospect.list = async () => null
   await assert.rejects(api.search(query))
-  prospect.filter = async () => ({ items: [], has_more: true, next_cursor: 'stuck' })
+  prospect.list = async () => ({ items: [], has_more: true, next_cursor: 'stuck' })
   await assert.rejects(api.search(query))
   assert.equal(calls.length + batches.length, 0)
 })
@@ -129,15 +137,24 @@ test('keeps usable business details and omits invalid ratings and review counts'
   assert.ok(rows.slice(1).every(row => !('rating' in row) && !('review_count' in row)))
 })
 
-test('search limits apply locally even when the model returns too many businesses', async () => {
+test('Max affects only the request and never truncates additional valid results', async () => {
   const matches = Array.from({ length: 30 }, (_, i) => ({ name: 'Business ' + i, phone }))
   for (const [max, limit] of [[undefined, 15], [-5, 1], [3, 3], [100, 25]]) {
     const { api, batches, calls } = fixture(matches)
-    assert.deepEqual(await api.search({ ...query, max }), { found: 30, added: limit, skipped: 30 - limit })
+    assert.deepEqual(await api.search({ ...query, max }), { found: 30, added: 30, skipped: 0 })
+    assert.ok(calls[0].prompt.includes('"max":' + limit + '}'))
     assert.equal(calls.length, 1)
     assert.equal(batches.length, 1)
-    assert.equal(batches[0].length, limit)
+    assert.equal(batches[0].length, matches.length)
   }
+})
+
+test('a request for two saves three distinct names but skips repeats and blank entries', async () => {
+  const { api, batches, calls } = fixture(['One', 'Two', 'one', 'Three', ' '].map(name => ({name, phone})))
+  assert.deepEqual(await api.search({...query, max:2}), {found:5, added:3, skipped:2})
+  assert.deepEqual(batches[0].map(x=>x.name), ['One','Two','Three'])
+  assert.equal(calls.length,1)
+  assert.equal(batches.length,1)
 })
 
 test('checks every page and deduplicates by normalized name and location regardless of phone', async () => {
@@ -214,16 +231,18 @@ test('one short draft uses public review data and saves automatically, edits pat
 })
 
 test('legacy drafts are reused and a blank response cannot erase a message', async () => {
-  const { api, calls, patches, core } = fixture([], [existing])
-  assert.equal(await api.draft({ ...existing, outreach_draft: 'Earlier draft' }), 'Earlier draft')
-  assert.equal(await api.draft({ ...existing, outreach_message: '', outreach_draft: 'Earlier draft' }), 'Earlier draft')
+  const { api, calls, patches, core, rows } = fixture([], [{ ...existing, outreach_draft:'Earlier draft' }])
+  assert.equal(await api.draft(existing), 'Earlier draft')
+  rows[0].outreach_message = ''
+  assert.equal(await api.draft(existing), 'Earlier draft')
+  delete rows[0].outreach_draft
   assert.equal(calls.length + patches.length, 0)
   core.InvokeLLM = async () => ({ message: '   ' })
   await assert.rejects(api.draft(existing))
   assert.equal(patches.length, 0)
 })
 
-test('signed-out or mismatched sessions cannot read, search, write or reuse another user’s drafts', async () => {
+test('signed-out sessions and server denials prevent reads, searches, writes and draft reuse', async () => {
   const { api, signIn, calls, patches, batches } = fixture([], [existing])
   for (const id of [null, 'other']) {
     signIn(id)
@@ -235,9 +254,18 @@ test('signed-out or mismatched sessions cannot read, search, write or reuse anot
     await assert.rejects(api.qualify(existing, true))
   }
   assert.equal(calls.length + patches.length + batches.length, 0)
-  const policy = JSON.parse(readFileSync(new URL('Prospect.jsonc', import.meta.url))).rls
-  for (const op of ['read', 'create', 'update']) assert.deepEqual(policy[op], { created_by_id: '{{user.id}}' })
-  assert.equal(policy.delete, false)
+})
+
+test('the existing app controls row access, including authorized shared records', async () => {
+  const schema = JSON.parse(readFileSync(new URL('Prospect.jsonc', import.meta.url)))
+  assert.equal(Object.hasOwn(schema, 'rls'), false)
+  const shared = { ...existing, id:'shared', created_by_id:'colleague' }
+  const restricted = { ...existing, id:'readonly', name:'Oak', created_by_id:'team' }
+  const { api, patches } = fixture([], [shared, restricted])
+  assert.deepEqual(await api.list(), [shared, restricted])
+  await api.qualify(shared,true)
+  await assert.rejects(api.qualify(restricted,true), /Access denied/)
+  assert.deepEqual(patches, [{id:'shared', patch:{qualified:true}}])
 })
 
 test('a session change during discovery prevents the bulk write', async () => {
