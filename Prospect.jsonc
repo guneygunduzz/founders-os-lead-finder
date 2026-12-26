@@ -1,0 +1,27 @@
+{
+  "name": "Prospect",
+  "type": "object",
+  "properties": {
+    "name": {"type":"string"},
+    "niche": {"type":"string"},
+    "phone": {"type":"string"},
+    "email": {"type":"string"},
+    "website": {"type":"string"},
+    "city": {"type":"string"},
+    "address": {"type":"string"},
+    "source_url": {"type":"string"},
+    "rating": {"type":"number"},
+    "reviews": {"type":"integer"},
+    "qualified": {"type":"boolean","default":false},
+    "outreach_draft": {"type":"string","default":""},
+    "stage": {"type":"string","default":"New"},
+    "notes": {"type":"string"}
+  },
+  "required": ["name"],
+  "rls": {
+    "create": {"created_by_id":"{{user.id}}"},
+    "read": {"created_by_id":"{{user.id}}"},
+    "update": {"created_by_id":"{{user.id}}"},
+    "delete": false
+  }
+}
