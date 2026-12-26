@@ -4,7 +4,7 @@ import { makeLeadFinder } from './review.mjs'
 import './LeadFinder.css'
 
 const leadFinderApi = makeLeadFinder(base44)
-const PAGE_SIZE = 10
+const PAGE_SIZE = 50
 const clean = value => String(value ?? '').trim()
 const nicheOf = row => clean(row.niche) || 'Uncategorized'
 
@@ -18,23 +18,58 @@ function webLink(value) {
   return null
 }
 
-function Contact({ row }) {
+const messageOf = row => clean(row.outreach_message) || clean(row.outreach_draft)
+
+function Icon({ kind }) {
+  const paths = {
+    spark: 'M10 3C9 10 8 11 2 12c6 1 7 2 8 9 1-7 2-8 8-9-6-1-7-2-8-9ZM19 2v6m-3-3h6m-3 12v4m-2-2h4',
+    download: 'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
+    arrow: 'M6 18 18 6M7 6h11v11',
+    search: 'M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0ZM16 16l6 6'
+  }
+  return <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none"
+    stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+    <path d={paths[kind]} />
+  </svg>
+}
+
+function ProspectRow({ row, busy, saving, onQualify, onOpen }) {
+  const name = clean(row.name) || 'Unnamed business'
   const site = webLink(row.website)
-  const source = webLink(row.source_url)
-  const query = [clean(row.name), clean(row.city) || clean(row.address), 'phone'].filter(Boolean).join(' ')
+  const reviews = clean(row.review_count) || clean(row.reviews)
+  const rating = clean(row.rating)
+  const hasMessage = Boolean(clean(messageOf(row)))
   return (
-    <div className="lf-contact">
-      <div>
-        <strong>{clean(row.phone) || 'No phone listed'}</strong>
-        {clean(row.name) && <a target="_blank" rel="noopener noreferrer"
-          href={'https://www.google.com/search?q=' + encodeURIComponent(query)}>Check this number</a>}
-      </div>
-      <span>{clean(row.email) || 'No email listed'}</span>
-      <div>
-        {site ? <a href={site} target="_blank" rel="noopener noreferrer">Website ↗</a> : 'No website listed'}
-        {source && site !== source && <a href={source} target="_blank" rel="noopener noreferrer">Source ↗</a>}
-      </div>
-    </div>
+    <tr data-qualified={Boolean(row.qualified)}>
+      <td className="lf-qualify">
+        <label>
+          <input type="checkbox" aria-label={'Qualified — ' + name} checked={Boolean(row.qualified)}
+            disabled={busy} onChange={event => onQualify(row, event.target.checked)} />
+          <span>{saving ? 'Saving…' : 'Qualified'}</span>
+        </label>
+      </td>
+      <th scope="row">{name}</th>
+      <td className="lf-contact">
+        <span>{clean(row.phone) || 'No phone'}</span>
+        <small>{clean(row.email) || 'No email'}</small>
+      </td>
+      <td className="lf-address">{clean(row.address) || 'No address'}</td>
+      <td className="lf-rating">
+        {rating && <strong><span aria-hidden="true">★ </span>{rating}</strong>}
+        {reviews && <small>{reviews} {Number(reviews) === 1 ? 'review' : 'reviews'}</small>}
+        {!rating && !reviews && 'Unrated'}
+      </td>
+      <td className="lf-niche"><span>{nicheOf(row)}</span><small>{clean(row.city)}</small></td>
+      <td className="lf-site">
+        {site ? <a href={site} target="_blank" rel="noopener noreferrer">Visit <Icon kind="arrow" /></a> : 'No website'}
+      </td>
+      <td className="lf-outreach">
+        <button type="button" disabled={busy} onClick={() => onOpen(row.id)}
+          aria-label={(hasMessage ? 'View' : 'Write') + ' outreach for ' + name}>
+          {hasMessage ? 'View' : 'Write'}
+        </button>
+      </td>
+    </tr>
   )
 }
 
@@ -42,15 +77,14 @@ function Outreach({ row, api, onSaved, onDismiss }) {
   const dialog = useRef(null)
   const pending = useRef(false)
   const started = useRef(false)
-  const [text, setText] = useState(row.outreach_draft || '')
+  const [text, setText] = useState(messageOf(row))
   const [busy, setBusy] = useState('')
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
-  const changed = text !== (row.outreach_draft || '')
+  const changed = text !== (messageOf(row))
 
   async function run(action) {
     if (pending.current) return
-    if (action === 'draft' && changed && text.trim() && !window.confirm('Replace your unsaved changes?')) return
     pending.current = true
     setBusy(action)
     setError('')
@@ -60,11 +94,14 @@ function Outreach({ row, api, onSaved, onDismiss }) {
         const suggestion = await api.draft(row)
         if (typeof suggestion !== 'string' || !suggestion.trim()) throw new Error()
         setText(suggestion)
-        setNotice('Review the draft before saving.')
+        onSaved(suggestion)
+        setNotice('Message saved.')
       } else if (action === 'save') {
-        await api.saveDraft(row, text)
-        onSaved(text)
-        setNotice('Draft saved.')
+        const body = text.trim()
+        await api.saveDraft(row, body)
+        setText(body)
+        onSaved(body)
+        setNotice('Message saved.')
       } else {
         await navigator.clipboard.writeText(text)
         setNotice('Copied to clipboard.')
@@ -84,7 +121,7 @@ function Outreach({ row, api, onSaved, onDismiss }) {
   useEffect(() => {
     const element = dialog.current
     element.showModal()
-    if (!started.current && !clean(row.outreach_draft)) {
+    if (!started.current && !clean(messageOf(row))) {
       started.current = true
       run('draft')
     }
@@ -93,7 +130,7 @@ function Outreach({ row, api, onSaved, onDismiss }) {
   }, [])
 
   function dismiss() {
-    if (busy === 'save') return
+    if (pending.current) return
     if (!changed || window.confirm('Close and discard unsaved changes?')) onDismiss()
   }
 
@@ -101,24 +138,18 @@ function Outreach({ row, api, onSaved, onDismiss }) {
     <dialog ref={dialog} className="lf-editor" aria-labelledby="lf-editor-title"
       onCancel={event => { event.preventDefault(); dismiss() }}>
       <div className="lf-bar">
-        <h2 id="lf-editor-title">Write Outreach</h2>
-        <button type="button" onClick={dismiss} disabled={busy === 'save'}>Close</button>
+        <h2 id="lf-editor-title">Outreach for {clean(row.name) || 'Unnamed business'}</h2>
+        <button type="button" onClick={dismiss} disabled={Boolean(busy)}>Close</button>
       </div>
-      <label>{row.name || 'Prospect'}
-        <textarea rows={9} value={text} disabled={Boolean(busy)}
-          placeholder={busy === 'draft' ? 'Writing a draft…' : 'Write your message here'}
-          onChange={event => { setText(event.target.value); setNotice(''); setError('') }} />
-      </label>
-      <p>Generating a new draft may use Base44 credits. Nothing is sent.</p>
+      <textarea rows={6} aria-label="Outreach message" value={text} disabled={Boolean(busy)}
+        placeholder={busy === 'draft' ? 'Writing your message…' : 'Write your message here'}
+        onChange={event => { setText(event.target.value); setNotice(''); setError('') }} />
       <div className="lf-actions">
-        <button disabled={Boolean(busy)} onClick={() => run('draft')}>
-          {busy === 'draft' ? 'Writing…' : 'Regenerate'}
-        </button>
-        <button disabled={Boolean(busy) || !text.trim()} onClick={() => run('copy')}>Copy</button>
         <button className="lf-primary" disabled={Boolean(busy) || !text.trim() || !changed}
-          onClick={() => run('save')}>{busy === 'save' ? 'Saving…' : 'Save Draft'}</button>
+          onClick={() => run('save')}>{busy === 'save' ? 'Saving…' : 'Save'}</button>
+        <button disabled={Boolean(busy) || !text.trim()} onClick={() => run('copy')}>Copy</button>
       </div>
-      <div role="status">{notice}</div>
+      <div role="status">{busy === 'draft' ? 'Writing your message…' : notice}</div>
       {error && <div role="alert">{error}</div>}
     </dialog>
   )
@@ -188,8 +219,8 @@ export default function LeadFinder({ api = leadFinderApi }) {
     setStatus('')
     try {
       const { added, skipped, found } = await api.search({ industry, location, max })
-      setStatus(found ? found + ' found · ' + added + ' added · ' + skipped + ' skipped' :
-        'No matches found. Try a broader industry or location.')
+      setStatus(added + ' added · ' + skipped + ' skipped' +
+        (found === 0 ? ' · No matches found. Try a broader industry or location.' : ''))
       setPage(1)
       setFilter(null)
     } catch {
@@ -220,7 +251,7 @@ export default function LeadFinder({ api = leadFinderApi }) {
   function download(all) {
     setError('')
     try {
-      api.exportCsv(all ? filtered : visible, all ? 'prospects.csv' : 'prospects-page-' + current + '.csv')
+      api.exportCsv(all ? filtered : visible, all ? 'leads-all.csv' : 'leads-page' + current + '.csv')
     } catch {
       setError('Could not download the CSV. Try again.')
     }
@@ -229,8 +260,8 @@ export default function LeadFinder({ api = leadFinderApi }) {
   return (
     <div className="fh-leads">
       <section className="lf-search" aria-label="Lead search">
-        <div className="lf-kicker">Lead Finder</div>
-        <h1>Find your next clients</h1>
+        <div className="lf-kicker"><Icon kind="spark" /> AI-Powered Business Search</div>
+        <h1>Find your next <span>clients</span></h1>
         <p>Search for local businesses and save new matches to Prospects.</p>
         <form onSubmit={search}>
           <label>Industry<input required name="industry" placeholder="Roofers" disabled={searching} /></label>
@@ -238,24 +269,22 @@ export default function LeadFinder({ api = leadFinderApi }) {
           <label>Max<input required name="max" type="number" min="1" max="25" step="1"
             defaultValue={15} disabled={searching} /></label>
           <button className="lf-primary" disabled={busy} type="submit">
-            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2">
-              <circle cx="8" cy="8" r="6" /><path d="m13 13 5 5" />
-            </svg>
+            <Icon kind="search" />
             {searching ? 'Searching…' : 'Find Leads'}
           </button>
         </form>
         <small>Searches and new outreach drafts may use Base44 credits.</small>
-        <div role="status">{searching ? 'Looking for businesses…' : status}</div>
+        <div role="status">{searching ? 'Searching for businesses… This usually takes 20–60 seconds.' : status}</div>
       </section>
 
       <section className="lf-results" aria-label="Saved prospects">
         <div className="lf-bar">
-          <h2>Prospects <span>{filtered.length}</span></h2>
+          <h2>Prospects <span>{rows.length}</span></h2>
           <div className="lf-actions">
-            <button disabled={busy || !visible.length} onClick={() => download(false)}
-              title="Download this page">Export CSV</button>
-            <button disabled={busy || !filtered.length} onClick={() => download(true)}
-              title="Download all filtered prospects">Export All</button>
+            <button className="lf-primary" disabled={busy || !visible.length} onClick={() => download(false)}
+              title="Download this page"><Icon kind="download" />Export CSV</button>
+            <button className="lf-all" disabled={busy || !filtered.length} onClick={() => download(true)}
+              title="Download all filtered prospects"><Icon kind="download" />Export All</button>
           </div>
         </div>
         <div className="lf-chips" role="group" aria-label="Filter by industry">
@@ -270,35 +299,23 @@ export default function LeadFinder({ api = leadFinderApi }) {
         {!loading && !loadFailed && !visible.length && (
           <div className="lf-empty"><strong>No saved prospects yet</strong><p>Run your first search above to build your list.</p></div>
         )}
-        <ul>
-          {visible.map(row => (
-            <li key={row.id} data-qualified={Boolean(row.qualified)}>
-              <div className="lf-business">
-                <small>{nicheOf(row)}</small>
-                <h3>{clean(row.name) || 'Unnamed business'}</h3>
-                <span>{clean(row.address) || clean(row.city) || 'Location unavailable'}</span>
-                <div>
-                  {clean(row.rating) && <span className="lf-rating">★ {row.rating} </span>}
-                  {clean(row.reviews) && <span>{row.reviews} {Number(row.reviews) === 1 ? 'review' : 'reviews'}</span>}
-                </div>
-              </div>
-              <Contact row={row} />
-              <div className="lf-tools">
-                <label><input type="checkbox" checked={Boolean(row.qualified)} disabled={busy}
-                  onChange={event => qualify(row, event.target.checked)} />{saving === row.id ? 'Saving…' : 'Qualified'}</label>
-                <button disabled={busy} onClick={() => setEditing(row.id)}>
-                  {clean(row.outreach_draft) ? 'Open Draft' : 'Write Outreach'}
-                </button>
-                <small>{clean(row.outreach_draft) ? 'Saved draft' : 'May use credits'}</small>
-              </div>
-            </li>
-          ))}
-        </ul>
+        {visible.length > 0 && (
+          <table aria-label="Prospects">
+            <thead><tr>
+              {['Qualified', 'Business', 'Contact', 'Address', 'Rating', 'Niche / City', 'Website', 'Outreach']
+                .map(title => <th key={title} scope="col">{title}</th>)}
+            </tr></thead>
+            <tbody>
+              {visible.map(row => <ProspectRow key={row.id} row={row} busy={busy}
+                saving={row.id === saving} onQualify={qualify} onOpen={setEditing} />)}
+            </tbody>
+          </table>
+        )}
         {filtered.length > 0 && (
           <nav aria-label="Prospect pages" className="lf-bar">
             <span>{offset + 1}–{offset + visible.length} of {filtered.length}</span>
             <div className="lf-actions">
-              <button disabled={current <= 1} onClick={() => setPage(current - 1)}>Previous</button>
+              <button disabled={current <= 1} onClick={() => setPage(current - 1)}>Prev</button>
               <span aria-live="polite">{current} / {pages}</span>
               <button disabled={current >= pages} onClick={() => setPage(current + 1)}>Next</button>
             </div>
@@ -306,7 +323,7 @@ export default function LeadFinder({ api = leadFinderApi }) {
         )}
       </section>
       {selected && <Outreach key={selected.id} row={selected} api={api}
-        onSaved={text => patch(selected.id, { outreach_draft: text })} onDismiss={() => setEditing(null)} />}
+        onSaved={text => patch(selected.id, { outreach_message: text })} onDismiss={() => setEditing(null)} />}
     </div>
   )
 }
