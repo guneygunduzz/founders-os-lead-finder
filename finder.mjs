@@ -65,7 +65,7 @@ export async function findProspects({ industry, location, max = 15 }, { discover
   const batch = []
   const stamp = new Date().toISOString()
   for (const match of matches) {
-    if (batch.length >= max) break
+    // Max sets the requested count. Keep extra unique matches from the same response.
     const name = clean(match?.name)
     const key = marketKey(name, location)
     if (!name || seen.has(key)) continue

@@ -25,18 +25,19 @@ export function makeLeadFinder(client) {
     return me.id
   }
   async function list() {
-    const owner = await session()
+    const user = await session()
     const rows = []
     const seen = new Set()
     let cursor
     do {
-      const page = await records.filter({ created_by_id: owner },
-        cursor ? { limit: 500, cursor } : { limit: 500, sort: '-created_date' })
+      // Let the existing Prospect permissions determine visibility.
+      const page = await records.list(cursor ? { limit: 500, cursor } : { limit: 500, sort: '-created_date' })
       const batch = Array.isArray(page) ? page : page?.items
-      if (!Array.isArray(batch) || batch.some(r => r.created_by_id !== owner)) {
+      if (!Array.isArray(batch)) {
         throw new Error('Cannot read your private list. Check Prospect access in the app.')
       }
       rows.push(...batch)
+      if (user !== await session()) throw new Error('Your session changed. Refresh your list.')
       if (!page.has_more) {
         const time = row => Date.parse(row.scraped_at || row.created_date) || 0
         return rows.sort((a, b) => time(b) - time(a))
@@ -78,17 +79,22 @@ export function makeLeadFinder(client) {
       busy = false
     }
   }
-  async function own(row) {
-    if (!row?.id || row.created_by_id !== await session()) throw new Error('Refresh your private list.')
+  async function current(row) {
+    if (!row?.id) throw new Error('Refresh your prospect list.')
+    const user = await session()
+    const record = await records.get(row.id)
+    if (record?.id !== row.id || user !== await session()) throw new Error('Refresh your prospect list.')
+    return { user, record }
   }
   return {
     list, search,
     async qualify(row, value) {
-      await own(row)
+      await session()
       return records.update(row.id, {qualified: value === true})
     },
     async draft(row) {
-      await own(row)
+      const { user, record } = await current(row)
+      row = record
       const saved = row.outreach_message?.trim() || row.outreach_draft
       if (saved?.trim()) return saved
       const {name, niche, city, website, rating} = row
@@ -109,12 +115,12 @@ export function makeLeadFinder(client) {
       })
       const message = typeof response?.message === 'string' && response.message.trim()
       if (!message) throw new Error('No draft was returned.')
-      await own(row)
+      if (user !== await session()) throw new Error('Your session changed. Refresh your list.')
       await records.update(row.id, {outreach_message: message})
       return message
     },
     async saveDraft(row, body) {
-      await own(row)
+      await session()
       return records.update(row.id, {outreach_message: String(body).trim()})
     },
     exportCsv(rows, filename) {
