@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { makeLeadFinder } from './review.mjs'
-import { csvFor } from './finder.mjs'
+import { csvFor, nicheKey, nicheOptions } from './finder.mjs'
 
 const query = { industry: ' Roofers ', location: ' Tampa ' }
 const phone = '813-555-0123'
@@ -182,6 +182,50 @@ test('checks every page and deduplicates by normalized name and location regardl
   const independent = fixture([{ name: 'CEDAR', phone: '813-555-0144' }])
   await independent.api.search(query)
   assert.equal(independent.rows[0].place_id, cedar[0].place_id)
+})
+
+test('one niche filter covers mixed-case labels without rewriting saved rows', () => {
+  const rows = ['roofers', ' Roofers ', 'ROOFERS', 'HVAC', 'Flat  Roofs', 'flat roofs'].map(niche => ({ niche }))
+  const original = structuredClone(rows)
+  assert.deepEqual(nicheOptions(rows), [['flat roofs', 'Flat Roofs'], ['hvac', 'HVAC'], ['roofers', 'Roofers']])
+  assert.equal(rows.filter(r => nicheKey(r.niche) === 'roofers').length, 3)
+  assert.deepEqual(rows, original)
+})
+
+test('a saved business with an alternate name, international prefix and www is skipped', async () => {
+  const before = { ...existing, name: 'Harbor Roofs Company', phone, website: 'https://www.harbor.example/about' }
+  const { api, rows, batches } = fixture([
+    { name: 'Harbor Roofs', phone: '+1 (813) 555-0123', website: 'http://HARBOR.example/' }
+  ], [before])
+  assert.deepEqual(await api.search(query), { found: 1, added: 0, skipped: 1 })
+  assert.deepEqual(rows, [before])
+  assert.equal(batches.length, 0)
+})
+
+test('alternate names in one batch match by both phone and host, never one alone', async () => {
+  const website = 'harbor.example'
+  const { api, rows } = fixture([
+    { name: 'Harbor', phone, website },
+    { name: 'Harbor Inc.', phone: '8135550123', website: 'https://www.harbor.example/path' },
+    { name: 'Shared phone', phone, website: 'other.example' },
+    { name: 'Shared site', phone: '8135550111', website },
+    { name: 'No phone', website }, { name: 'No site', phone },
+    { name: 'No details' }, { name: 'Other business' }
+  ])
+  assert.deepEqual(await api.search(query), { found: 8, added: 7, skipped: 1 })
+  assert.equal(rows.some(row => row.name === 'Harbor Inc.'), false)
+  assert.equal((await api.search(query)).added, 0)
+})
+
+test('keep separate locations and distinct street branches with a shared office', async () => {
+  const info = { phone, website: 'harbor.example' }
+  const { api, rows } = fixture([
+    { ...info, name: 'Harbor Inc.', address: '21 Bay St., Tampa' },
+    { ...info, name: 'Harbor North', address: '80 Bay Street' }
+  ], [{ ...existing, ...info, address: '21 Bay Street' }])
+  assert.equal((await api.search(query)).added, 1)
+  assert.equal(rows[1].name, 'Harbor North')
+  assert.equal((await api.search({ ...query, location: 'Orlando' })).added, 2)
 })
 
 test('empty results skip writes and failed calls or saves never trigger automatic retries', async () => {
