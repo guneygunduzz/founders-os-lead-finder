@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { base44 } from '@/api/base44Client'
 import { makeLeadFinder } from './review.mjs'
+import { nicheKey, nicheOptions } from './finder.mjs'
 import './LeadFinder.css'
 
 const leadFinderApi = makeLeadFinder(base44)
@@ -188,9 +189,9 @@ export default function LeadFinder({ api = leadFinderApi }) {
     return () => { version.current++ }
   }, [reload])
 
-  const niches = [...new Set(rows.map(nicheOf))].sort()
-  const active = niches.includes(filter) ? filter : null
-  const filtered = active ? rows.filter(row => nicheOf(row) === active) : rows
+  const niches = nicheOptions(rows)
+  const active = niches.some(([key]) => key === filter) ? filter : null
+  const filtered = active === null ? rows : rows.filter(row => nicheKey(nicheOf(row)) === active)
   const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
   const current = Math.min(page, pages)
   const offset = (current - 1) * PAGE_SIZE
@@ -288,9 +289,9 @@ export default function LeadFinder({ api = leadFinderApi }) {
           </div>
         </div>
         <div className="lf-chips" role="group" aria-label="Filter by industry">
-          {[null, ...niches].map(niche => (
+          {[[null, 'All'], ...niches].map(([niche, label]) => (
             <button key={niche === null ? 'all' : 'filter-' + niche} aria-pressed={active === niche}
-              onClick={() => { setFilter(niche); setPage(1) }}>{niche ?? 'All'}</button>
+              onClick={() => { setFilter(niche); setPage(1) }}>{label}</button>
           ))}
         </div>
         {error && <div role="alert">{error}</div>}
