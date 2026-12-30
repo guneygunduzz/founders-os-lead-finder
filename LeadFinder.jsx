@@ -265,7 +265,7 @@ export default function LeadFinder({ api = leadFinderApi }) {
         <p>Search for local businesses and save new matches to Prospects.</p>
         <form onSubmit={search}>
           <label>Industry<input required name="industry" placeholder="Roofers" disabled={searching} /></label>
-          <label>Location<input required name="location" placeholder="Tampa, FL" disabled={searching} /></label>
+          <label>Location<input required name="location" placeholder="Toronto" disabled={searching} /></label>
           <label>Max<input required name="max" type="number" min="1" max="25" step="1"
             defaultValue={15} disabled={searching} /></label>
           <button className="lf-primary" disabled={busy} type="submit">
