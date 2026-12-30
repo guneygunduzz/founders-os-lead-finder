@@ -15,6 +15,39 @@ function marketKey(name, city) {
   return 'ai-' + words(name).replaceAll(' ', '-') + '__' + words(city).replaceAll(' ', '-')
 }
 
+// Treat case and spacing as display differences, including on pre-upgrade rows.
+export function nicheKey(value) {
+  return clean(value).normalize('NFC').toLowerCase()
+}
+
+export function nicheOptions(rows) {
+  const labels = new Map()
+  for (const row of rows) {
+    const label = clean(row.niche) || 'Uncategorized'
+    const key = nicheKey(label)
+    if (!labels.has(key)) {
+      labels.set(key, label === key ? label[0].toUpperCase() + label.slice(1) : label)
+    }
+  }
+  return [...labels].sort(([a], [b]) => a.localeCompare(b))
+}
+
+// A shared phone OR shared site is insufficient. Compare both in the same market.
+function contactKey(row, city) {
+  const site = link(row.website)
+  const digits = clean(row.phone).split(/\s*(?:ext\.?|x|#)\s*\d+\s*$/i)[0].replace(/\D/g, '')
+  const number = digits.length === 11 && digits.startsWith('1') ? digits.slice(1) : digits
+  if (!site || !words(city) || number.length < 10 || number.length > 15 || /^(\d)\1+$/.test(number)) return null
+  const host = new URL(site).hostname.replace(/^www\./, '').replace(/\.$/, '')
+  return JSON.stringify([words(city), number, host])
+}
+
+function addressKey(row) {
+  const address = words(clean(row.address).split(',')[0])
+  return /^\d/.test(address) ? address.replace(/\b(street|road|avenue|drive|boulevard)\b/g,
+    part => ({ street: 'st', road: 'rd', avenue: 'ave', drive: 'dr', boulevard: 'blvd' })[part]) : ''
+}
+
 function link(value) {
   const raw = clean(value)
   if (!raw || /[\s\\]/.test(raw)) return ''
@@ -55,10 +88,18 @@ export async function findProspects({ industry, location, max = 15 }, { discover
   const saved = await list()
   if (!Array.isArray(saved)) throw new Error('Could not check saved prospects.')
   const seen = new Set()
+  const contacts = new Map()
+  function rememberContact(key, address) {
+    if (!key) return
+    if (!contacts.has(key)) contacts.set(key, new Set())
+    contacts.get(key).add(address)
+  }
   for (const row of saved) {
     if (row.place_id) seen.add(row.place_id)
     // Manual entries and records saved before this upgrade may have no key.
-    if (row.name && row.city) seen.add(marketKey(row.name, row.city))
+    const name = clean(row.name) || clean(row.business_name)
+    if (name && row.city) seen.add(marketKey(name, row.city))
+    rememberContact(contactKey(row, row.city), addressKey(row))
   }
   const matches = await discover({ industry, location, max })
   if (!Array.isArray(matches)) throw new Error('Unexpected search response.')
@@ -69,7 +110,13 @@ export async function findProspects({ industry, location, max = 15 }, { discover
     const name = clean(match?.name)
     const key = marketKey(name, location)
     if (!name || seen.has(key)) continue
+    const contact = contactKey(match, location)
+    const address = addressKey(match)
+    const previous = contacts.get(contact)
+    // Distinct street addresses can identify branches sharing a central office.
+    if (previous && (!address || previous.has('') || previous.has(address))) continue
     seen.add(key)
+    rememberContact(contact, address)
     batch.push(newProspect(match, name, location, industry, key, stamp))
   }
   if (batch.length) await bulkCreate(batch)
